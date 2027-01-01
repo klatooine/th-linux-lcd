@@ -6,7 +6,7 @@ The LCD backlight can be turned on or off independently of animation streaming.
 
 ## Commands
 
-The GUI exposes two buttons in the header: **ON** and **OFF**.
+The window has one button at the top, **Turn screen off** or **Turn screen on**.
 
 These send `ScreenOn` / `ScreenOff` commands to the daemon, which writes a single 440-byte interrupt packet to the control endpoint.
 

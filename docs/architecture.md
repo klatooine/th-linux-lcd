@@ -116,18 +116,26 @@ The GUI uses egui's immediate-mode paradigm. Key state:
 
 ```rust
 struct App {
-    videos:      Vec<Video>,
-    standby:     Vec<StandbyImage>,
-    boot_anims:  Vec<BootAnim>,
-    tab:         Tab,            // Animation | Standby | Boot
-    bg_task:     Option<BgTask>, // running upload (non-blocking channel)
+    lib:           Library,         // items and their renditions
+    slot:          Slot,            // Live | Idle | Startup
+    selected:      [Option<String>; 3], // selected item per slot
+    bg_task:       Option<BgTask>,  // running import or upload (non-blocking channel)
     daemon_status: DaemonStatus,
     preview_texture: Option<TextureHandle>,
-    thumb_cache: HashMap<String, TextureHandle>,
+    thumb_cache:   HashMap<String, TextureHandle>,
+    // ...
 }
 ```
 
-Imports (file picker + Pillow), preparing uploads at the current screen rotation, and the uploads themselves run on a background thread and post a `BgDone` result back via a `channel`; the UI thread never blocks on them. Quick commands (play, stop, screen, overlay) run in order on a second thread for the same reason. Uploads to flash require confirmation in a dialog.
+Imports (file picker + Pillow), preparing uploads at the current screen rotation, and the uploads themselves run on a background thread and post a `BgDone` result back via a `channel`; the UI thread never blocks on them. Quick commands (play, stop, screen, overlay) run in order on a second thread for the same reason. Uploads to flash ask for confirmation first. Removing an item deletes its files only once it can no longer be undone.
+
+### The library
+
+An item is one GIF or picture the user added, with a copy of the original in `sources/`. It has up to three *renditions*: the frames streamed live, the idle picture and the startup container. Adding an item makes the live one; the others are made the first time they are saved to the cooler, with the crop chosen when it was added.
+
+`library.json` holds only the items. The renditions stay in `videos.json`, `standby.json` and `boot.json`, which the daemon and the tray read. A library from before `library.json` existed is converted when it is loaded: each entry becomes an item, and a GIF that was added as both an animation and a boot animation becomes one.
+
+The built-in animations (`assets/animations/`, drawn by `generate.py` there) are added once; the file `defaults-added` keeps removed ones from coming back.
 
 ---
 
@@ -137,7 +145,10 @@ Imports (file picker + Pillow), preparing uploads at the current screen rotation
 |------|---------------|
 | `src/main.rs` | Entry point — routes to `daemon::run()` or `gui::run()` |
 | `src/daemon.rs` | Unix socket server, validation, USB thread (streaming, uploads, reconnect) |
-| `src/gui.rs` | egui UI: all three tabs, gallery, circle preview, background tasks, single-instance guard |
+| `src/gui.rs` | App state and actions, background tasks, single-instance guard |
+| `src/gui/screens.rs` | What each screen looks like |
+| `src/gui/theme.rs` | Colours, fonts and widgets |
+| `src/library.rs` | The shared library: items, renditions, conversion of old libraries, built-in animations |
 | `src/tray.rs` | System tray icon (`ksni`, D-Bus StatusNotifierItem) |
 | `src/lib.rs` | Library crate shared by the app and the example |
 | `src/usb.rs` | Low-level USB protocol: open, send_frame, set_screen, upload |
@@ -155,12 +166,15 @@ Imports (file picker + Pillow), preparing uploads at the current screen rotation
 All state is stored in `~/.local/share/th-linux-lcd/`:
 
 ```
-videos.json      Vec<Video>      — imported GIF manifest
+library.json     Vec<Item>       — the library: which renditions belong together
+videos.json      Vec<Video>      — frames to stream
 standby.json     Vec<StandbyImage>
 boot.json        Vec<BootAnim>
 autoplay.json    id of the video to resume when the daemon starts
 on_device.json   ids of the standby image / boot animation last written by the app (the device has no read-back command)
 overlay.json     stats overlay settings (owned by the daemon)
+sources/<id>     copy of each item's original file
+defaults-added   present once the built-in animations were added
 frames/<id>/     f00001.jpg … fNNNNN.jpg  (extracted animation frames)
 settings.json    global settings (screen rotation)
 standby/<id>-rot<deg>.jpg                 (standby image rotated for the screen, made on upload)
@@ -170,10 +184,10 @@ boot/<id>.gif                             (copy of the source GIF, for rebuildin
 restore.tmp/                              (staging folder while a backup is imported)
 ```
 
-Manifests store base64-encoded 96×96 JPEG thumbnails inline to avoid extra disk reads on startup. They are written atomically (temp file + fsync + rename). A manifest that fails to parse is copied to `*.json.corrupt` and reported in the status bar instead of being silently overwritten.
+Manifests store base64-encoded 96×96 JPEG thumbnails inline to avoid extra disk reads on startup. They are written atomically (temp file + fsync + rename). A manifest that fails to parse is copied to `*.json.corrupt` and reported in the window instead of being silently overwritten.
 
 ### Backups
 
-A backup is an uncompressed tar (the media is already JPEG). `backup.json` comes first and holds a format version, the three item lists, the settings, the overlay settings, the update preferences and the autoplay id; the media files follow under the same relative names as above. `on_device.json` is left out, because a backup cannot know what is on the cooler when it is restored.
+A backup is an uncompressed tar (the media is already JPEG). `backup.json` comes first and holds a format version, the library items, the three rendition lists, the settings, the overlay settings, the update preferences and the autoplay id; the media files follow under the same relative names as above. `on_device.json` is left out, because a backup cannot know what is on the cooler when it is restored.
 
 On import, items are matched by id. Items the library already has are kept, unless their files are missing or damaged. Files are unpacked to `restore.tmp/`, checked with the same validators the daemon uses, and only then moved into place; absolute paths in the manifest are rewritten for the new library. Incomplete or damaged items are skipped and counted.

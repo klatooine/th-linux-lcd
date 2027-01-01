@@ -8,15 +8,17 @@
 //! standby/<id>.jpg          standby images
 //! boot/<id>.bootanim        boot containers
 //! boot/<id>.gif             their source GIFs, needed to rebuild at another rotation
+//! source/<id>               original files of library items
 //! ```
 //!
 //! A backup is untrusted input: entry names are only matched against the
 //! patterns above (never used as paths), sizes are limited, and every file gets
 //! the same checks as one about to be sent to the device.
 
+use crate::library::{source_file, Item, Library, MAX_SOURCE_BYTES};
 use crate::shared::{
-    self, boot_source, frame_file, frames_dir, BootAnim, OverlaySettings, Settings, StandbyImage, Video,
-    MAX_BOOT_BYTES, MAX_STANDBY_BYTES, MAX_STREAM_FRAMES,
+    self, frame_file, frames_dir, BootAnim, OverlaySettings, Settings, StandbyImage, Video, MAX_BOOT_BYTES,
+    MAX_STANDBY_BYTES, MAX_STREAM_FRAMES,
 };
 use crate::update::{self, Prefs};
 use crate::usb::MAX_FRAME_BYTES;
@@ -39,6 +41,8 @@ struct Manifest {
     app: String,
     format: u32,
     #[serde(default)]
+    items: Vec<Item>,
+    #[serde(default)]
     videos: Vec<Video>,
     #[serde(default)]
     standby: Vec<StandbyImage>,
@@ -59,7 +63,7 @@ struct Manifest {
 #[derive(Debug, Default)]
 pub struct Exported {
     pub items: usize,
-    /// Library items left out because their files are missing or damaged.
+    /// Renditions left out because their files are missing or damaged.
     pub skipped: usize,
     /// Boot animations saved without their source GIF: they restore fine but
     /// cannot be rebuilt at another screen rotation.
@@ -71,6 +75,8 @@ pub struct Exported {
 /// settings.
 #[derive(Debug, Default)]
 pub struct Restored {
+    /// Every item in the backup, also those the library already had.
+    pub items: Vec<Item>,
     pub videos: Vec<Video>,
     pub standby: Vec<StandbyImage>,
     pub boot: Vec<BootAnim>,
@@ -131,14 +137,12 @@ fn source_ok(path: &Path) -> bool {
     small && File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && is_gif(&head)
 }
 
-// ── Export ───────────────────────────────────────────────────────────────────
-
-fn complete<T>(loaded: (Vec<T>, Option<String>)) -> Result<Vec<T>, String> {
-    match loaded {
-        (items, None) => Ok(items),
-        (_, Some(e)) => Err(e), // never pass off an unreadable library as an empty one
-    }
+fn stored_ok(data: &Path, id: &str) -> bool {
+    shared::is_valid_id(id)
+        && fs::metadata(source_file(data, id)).is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES)
 }
+
+// ── Export ───────────────────────────────────────────────────────────────────
 
 fn add_bytes<W: Write>(tar: &mut tar::Builder<W>, name: &str, bytes: &[u8]) -> Result<(), String> {
     let mut h = tar::Header::new_gnu();
@@ -155,15 +159,18 @@ fn add_file<W: Write>(tar: &mut tar::Builder<W>, name: &str, path: &Path) -> Res
 /// Write the library in `data` and its settings to `dest`. `dest` is only
 /// replaced once the backup is complete.
 pub fn export(data: &Path, dest: &Path) -> Result<Exported, String> {
-    let mut videos = complete(shared::load_videos(data))?;
-    let mut standby = complete(shared::load_standby(data))?;
-    let mut boot = complete(shared::load_boot(data))?;
+    let mut lib = match Library::load(data) {
+        (lib, errors) if errors.is_empty() => lib,
+        (_, errors) => return Err(errors.join("; ")), // never pass off an unreadable library as an empty one
+    };
+    let (videos, standby, boot) = (&mut lib.videos, &mut lib.standby, &mut lib.boot);
     let total = videos.len() + standby.len() + boot.len();
     videos.retain(|v| shared::is_valid_id(&v.id) && frames_ok(&frames_dir(data, &v.id), v));
     standby.retain(|i| shared::is_valid_id(&i.id) && standby_ok(Path::new(&i.path)));
     boot.retain(|a| shared::is_valid_id(&a.id) && boot_ok(Path::new(&a.path)));
-    let items = videos.len() + standby.len() + boot.len();
-    let mut done = Exported { items, skipped: total - items, without_source: 0 };
+    let skipped = total - (videos.len() + standby.len() + boot.len());
+    lib.reconcile();
+    let mut done = Exported { items: lib.items.len(), skipped, without_source: 0 };
 
     let json = |r: serde_json::Result<serde_json::Value>| r.map_err(|e| e.to_string());
     let manifest = Manifest {
@@ -173,9 +180,10 @@ pub fn export(data: &Path, dest: &Path) -> Result<Exported, String> {
         overlay: json(serde_json::to_value(shared::load_overlay_settings(data)))?,
         updates: json(serde_json::to_value(update::load_prefs(data)))?,
         autoplay: shared::load_autoplay(data),
-        videos,
-        standby,
-        boot,
+        items: lib.items,
+        videos: lib.videos,
+        standby: lib.standby,
+        boot: lib.boot,
     };
 
     let mut part = dest.file_name().ok_or("invalid file name")?.to_os_string();
@@ -197,11 +205,17 @@ pub fn export(data: &Path, dest: &Path) -> Result<Exported, String> {
         for a in &manifest.boot {
             add_file(&mut tar, &format!("boot/{}.bootanim", a.id), Path::new(&a.path))?;
             let source = Path::new(&a.source_gif);
-            if source_ok(source) {
+            let kept = manifest.items.iter().any(|it| it.boot.as_ref() == Some(&a.id) && stored_ok(data, &it.id));
+            if kept {
+                // stored once, with the item
+            } else if source_ok(source) {
                 add_file(&mut tar, &format!("boot/{}.gif", a.id), source)?;
             } else {
                 done.without_source += 1;
             }
+        }
+        for it in manifest.items.iter().filter(|it| stored_ok(data, &it.id)) {
+            add_file(&mut tar, &format!("source/{}", it.id), &source_file(data, &it.id))?;
         }
         let file = tar.into_inner().map_err(io)?.into_inner().map_err(|e| io(e.into_error()))?;
         file.sync_all().map_err(io)?;
@@ -226,7 +240,12 @@ impl Drop for Staging {
 
 /// Map an archive entry to its place under `root` and its size limit, if it is
 /// a file of an item in `wanted`.
-fn entry_target(name: &str, root: &Path, wanted: &HashSet<String>) -> Option<(PathBuf, usize)> {
+fn entry_target(
+    name: &str,
+    root: &Path,
+    wanted: &HashSet<String>,
+    items: &HashSet<String>,
+) -> Option<(PathBuf, usize)> {
     let parts: Vec<&str> = name.split('/').collect();
     let known = |id: &str| wanted.contains(id);
     match parts[..] {
@@ -238,12 +257,13 @@ fn entry_target(name: &str, root: &Path, wanted: &HashSet<String>) -> Option<(Pa
             let id = file.strip_suffix(".jpg").filter(|id| known(id))?;
             Some((standby_file(root, id), MAX_STANDBY_BYTES))
         }
+        ["source", id] if items.contains(id) => Some((source_file(root, id), MAX_SOURCE_BYTES as usize)),
         ["boot", file] => {
             if let Some(id) = file.strip_suffix(".bootanim").filter(|id| known(id)) {
                 return Some((boot_file(root, id), MAX_BOOT_BYTES));
             }
             let id = file.strip_suffix(".gif").filter(|id| known(id))?;
-            Some((boot_source(root, id), MAX_GIF_BYTES))
+            Some((shared::boot_source(root, id), MAX_GIF_BYTES))
         }
         _ => None,
     }
@@ -281,15 +301,10 @@ fn move_into(from: &Path, to: &Path) -> Result<(), String> {
     result.map_err(|e| format!("could not write {}: {e}", to.display()))
 }
 
-/// Unpack the items of backup `src` that the library in `data` does not have.
-/// Nothing in the library is removed or changed.
-pub fn import(data: &Path, src: &Path) -> Result<Restored, String> {
-    const NOT_A_BACKUP: &str = "this is not a TH Linux LCD backup";
-    let file = File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let mut archive = tar::Archive::new(BufReader::new(file));
-    let mut entries = archive.entries().map_err(|e| e.to_string())?;
+const NOT_A_BACKUP: &str = "this is not a TH Linux LCD backup";
 
-    let mut first = entries.next().and_then(Result::ok).ok_or(NOT_A_BACKUP)?;
+fn read_manifest<R: Read>(first: Option<std::io::Result<tar::Entry<R>>>) -> Result<Manifest, String> {
+    let mut first = first.and_then(Result::ok).ok_or(NOT_A_BACKUP)?;
     if first.path_bytes().as_ref() != MANIFEST.as_bytes() {
         return Err(NOT_A_BACKUP.into());
     }
@@ -302,7 +317,33 @@ pub fn import(data: &Path, src: &Path) -> Result<Restored, String> {
     if head["format"].as_u64().is_none_or(|f| f > u64::from(FORMAT)) {
         return Err("this backup was made by a newer version of the app; update first".into());
     }
-    let m: Manifest = serde_json::from_value(head).map_err(|e| format!("the backup is damaged: {e}"))?;
+    let mut m: Manifest = serde_json::from_value(head).map_err(|e| format!("the backup is damaged: {e}"))?;
+    // Backups made before items existed have none.
+    let mut lib = Library { items: m.items, videos: m.videos, standby: m.standby, boot: m.boot };
+    lib.reconcile();
+    Library { items: m.items, videos: m.videos, standby: m.standby, boot: m.boot } = lib;
+    Ok(m)
+}
+
+fn open(src: &Path) -> Result<tar::Archive<BufReader<File>>, String> {
+    let file = File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    Ok(tar::Archive::new(BufReader::new(file)))
+}
+
+/// How many library items a backup holds, without unpacking it.
+pub fn peek(src: &Path) -> Result<usize, String> {
+    let mut archive = open(src)?;
+    let first = archive.entries().map_err(|e| e.to_string())?.next();
+    Ok(read_manifest(first)?.items.len())
+}
+
+/// Unpack the items of backup `src` that the library in `data` does not have.
+/// Nothing in the library is removed or changed.
+pub fn import(data: &Path, src: &Path) -> Result<Restored, String> {
+    let mut archive = open(src)?;
+    let mut entries = archive.entries().map_err(|e| e.to_string())?;
+    let m = read_manifest(entries.next())?;
+    let item_ids: HashSet<String> = m.items.iter().map(|it| it.id.clone()).collect();
 
     // Items whose files are intact are kept as they are.
     let have: HashSet<String> = {
@@ -334,7 +375,7 @@ pub fn import(data: &Path, src: &Path) -> Result<Restored, String> {
         // A cut-off file: keep what came before; incomplete items are skipped below.
         let Ok(mut entry) = entry else { break };
         let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        let Some((path, max)) = entry_target(&name, &stage.0, &wanted) else { continue };
+        let Some((path, max)) = entry_target(&name, &stage.0, &wanted, &item_ids) else { continue };
         let Some(bytes) = read_entry(&mut entry, max) else { continue };
         let write = || {
             fs::create_dir_all(path.parent().unwrap_or(&stage.0))?;
@@ -371,9 +412,9 @@ pub fn import(data: &Path, src: &Path) -> Result<Restored, String> {
             let path = boot_file(data, &a.id);
             move_into(&staged, &path)?;
             a.path = path.display().to_string();
-            let source = boot_source(&stage.0, &a.id);
+            let source = shared::boot_source(&stage.0, &a.id);
             if source_ok(&source) {
-                let kept = boot_source(data, &a.id);
+                let kept = shared::boot_source(data, &a.id);
                 move_into(&source, &kept)?;
                 a.source_gif = kept.display().to_string();
             }
@@ -386,6 +427,14 @@ pub fn import(data: &Path, src: &Path) -> Result<Restored, String> {
     if out.damaged > 0 && out.added() + existing == 0 {
         return Err("the backup is damaged; nothing could be restored".into());
     }
+
+    for it in &m.items {
+        let (staged, kept) = (source_file(&stage.0, &it.id), source_file(data, &it.id));
+        if staged.is_file() && !kept.exists() {
+            move_into(&staged, &kept)?;
+        }
+    }
+    out.items = m.items;
 
     out.settings = serde_json::from_value::<Settings>(m.settings)
         .ok()
@@ -560,6 +609,35 @@ mod tests {
     }
 
     #[test]
+    fn items_and_their_sources_are_restored() {
+        let (lib, v, s, b) = sample();
+        let item = Item {
+            id: Uuid::new_v4().to_string(),
+            name: "one".into(),
+            fit: crate::import::Fit::Fill { x: 0.25, y: 0.5 },
+            video: Some(v.id.clone()),
+            standby: Some(s.id.clone()),
+            boot: Some(b.id.clone()),
+        };
+        shared::save_items(&lib.0, std::slice::from_ref(&item)).unwrap();
+        fs::create_dir(lib.0.join("sources")).unwrap();
+        fs::write(source_file(&lib.0, &item.id), b"GIF89a original").unwrap();
+        let file = lib.0.join("b.tar");
+        assert_eq!(export(&lib.0, &file).unwrap().items, 1);
+        assert_eq!(peek(&file).unwrap(), 1);
+
+        let new = Lib::new();
+        let mut library = Library::default();
+        assert_eq!(library.merge(import(&new.0, &file).unwrap()), 1);
+        assert_eq!(library.items, std::slice::from_ref(&item));
+        assert_eq!(fs::read(source_file(&new.0, &item.id)).unwrap(), b"GIF89a original");
+        library.save(&new.0).unwrap();
+        // Again: nothing new, nothing twice.
+        assert_eq!(library.merge(import(&new.0, &file).unwrap()), 0);
+        assert_eq!((library.items.len(), library.videos.len()), (1, 1));
+    }
+
+    #[test]
     fn rejects_other_files_and_newer_formats() {
         let lib = Lib::new();
         let file = lib.0.join("b.tar");
@@ -580,8 +658,9 @@ mod tests {
     fn entry_names_cannot_escape() {
         let id = Uuid::new_v4().to_string();
         let wanted = HashSet::from([id.clone()]);
+        let items = HashSet::from([Uuid::new_v4().to_string()]);
         let root = Path::new("/r");
-        let t = |n: &str| entry_target(n, root, &wanted).map(|(p, _)| p);
+        let t = |n: &str| entry_target(n, root, &wanted, &items).map(|(p, _)| p);
         assert_eq!(t(&format!("frames/{id}/f00001.jpg")), Some(root.join(format!("frames/{id}/f00001.jpg"))));
         assert_eq!(t(&format!("frames/{id}/f{:05}.jpg", MAX_STREAM_FRAMES + 1)), None);
         assert_eq!(t(&format!("frames/{id}/../../x.jpg")), None);
@@ -589,5 +668,9 @@ mod tests {
         assert_eq!(t("standby/..jpg"), None);
         assert_eq!(t("/etc/passwd"), None);
         assert_eq!(t(&format!("boot/{}.gif", Uuid::new_v4())), None, "not in the manifest");
+        let item = items.iter().next().unwrap();
+        assert_eq!(t(&format!("source/{item}")), Some(source_file(root, item)));
+        assert_eq!(t(&format!("source/{id}")), None, "not an item");
+        assert_eq!(t("source/../library.json"), None);
     }
 }

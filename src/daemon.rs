@@ -197,6 +197,7 @@ struct UsbThread {
     stream: Option<Stream>,
     autoplay_checked: bool,
     settle: Option<FlashSettle>,
+    screen_off: bool,
     quitting: bool,
     sampler: Sampler,
     metrics: Metrics,
@@ -221,6 +222,7 @@ impl UsbThread {
             stream: None,
             autoplay_checked: false,
             settle: None,
+            screen_off: false,
             quitting: false,
             sampler: Sampler::default(),
             metrics: Metrics::default(),
@@ -542,7 +544,7 @@ impl UsbThread {
                 if self.settle.is_some() {
                     Err("The device is writing flash; try again in a few seconds".into())
                 } else {
-                    self.with_device(|d| usb::set_screen(d, on))
+                    self.with_device(|d| usb::set_screen(d, on)).inspect(|()| self.screen_off = !on)
                 }
             }
             UsbCmd::SetOverlay(settings) => {
@@ -641,6 +643,7 @@ impl UsbThread {
             device_found: self.device.is_some(),
             fps: self.stream.as_ref().map_or(0.0, |s| s.fps),
             flash_busy: self.settle.is_some(),
+            screen_off: self.screen_off,
             metrics: self.metrics,
             overlay: self.overlay,
         };
