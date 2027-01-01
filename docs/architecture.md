@@ -142,6 +142,7 @@ Imports (file picker + Pillow), preparing uploads at the current screen rotation
 | `src/usb.rs` | Low-level USB protocol: open, send_frame, set_screen, upload |
 | `src/shared.rs` | IPC types, data model, atomic persistence, boot container build/validate, unit tests |
 | `src/import.rs` | python3/Pillow import scripts (paths passed as argv) |
+| `src/backup.rs` | Backup files: export the library and settings to a `.tar`, validate and restore one |
 | `src/metrics.rs` | Host sensors: CPU temp (hwmon), CPU load (`/proc/stat`), RAM (`/proc/meminfo`), GPU (NVML or amdgpu sysfs) |
 | `src/overlay.rs` | Stats overlay: aligned grid layout (inline, or label-over-value "dashboard" for Metal/Kawaii), four styles (Terminal, Retro amber CRT, Heavy-metal chrome, Kawaii bubble stickers) built from coverage masks, gradients, extrusion and outlines; fonts from `assets/fonts/` (OFL) and Hack; size and vertical position adjustable; blended onto frames and re-encoded as 4:4:4 JPEG |
 | `examples/test_boot.rs` | Standalone upload tool for debugging the boot animation protocol |
@@ -164,6 +165,14 @@ settings.json    global settings (screen rotation)
 standby/<id>-rot<deg>.jpg                 (standby image rotated for the screen, made on upload)
 standby/<id>.jpg                          (converted standby images)
 boot/<id>.bootanim                        (Update_Boot_GIF container)
+boot/<id>.gif                             (source GIF of a boot animation restored from a backup)
+restore.tmp/                              (staging folder while a backup is imported)
 ```
 
 Manifests store base64-encoded 96×96 JPEG thumbnails inline to avoid extra disk reads on startup. They are written atomically (temp file + fsync + rename). A manifest that fails to parse is copied to `*.json.corrupt` and reported in the status bar instead of being silently overwritten.
+
+### Backups
+
+A backup is an uncompressed tar (the media is already JPEG). `backup.json` comes first and holds a format version, the three item lists, the settings, the overlay settings and the autoplay id; the media files follow under the same relative names as above. `on_device.json` is left out, because a backup cannot know what is on the cooler when it is restored.
+
+On import, items are matched by id. Items the library already has are kept, unless their files are missing or damaged. Files are unpacked to `restore.tmp/`, checked with the same validators the daemon uses, and only then moved into place; absolute paths in the manifest are rewritten for the new library. Incomplete or damaged items are skipped and counted.

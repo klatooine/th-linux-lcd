@@ -60,6 +60,14 @@ Turn it on in the **Stats on LCD** card on the Animation tab. You can:
 
 The stats update every 2 seconds and are drawn on streamed GIFs only. Coolant temperature comes from the pump itself, CPU and RAM from Linux, and GPU from the NVIDIA driver or AMD's sysfs.
 
+## Backups
+
+Use **EXPORT** and **IMPORT** under *Backup*, at the bottom of the sidebar, to save everything to one `.tar` file and restore it later or on another PC.
+
+- **A backup contains** your animations, standby images and boot animations (with their source GIFs, if those still exist), the screen rotation, the stats settings, and which animation was playing.
+- **Importing** adds what's missing and never removes anything from your library. The rotation and stats settings are replaced with the backup's. If nothing is playing, the animation from the backup starts.
+- Importing never writes to the cooler's flash. To put a restored standby image or boot animation on the LCD, select it and click **WRITE TO LCD**.
+
 ## Troubleshooting
 
 | Problem | Fix |
