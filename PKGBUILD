@@ -11,8 +11,18 @@ makedepends=('cargo' 'git')
 optdepends=('zenity: file picker for importing GIFs and images'
             'snixembed: tray icon on desktops without StatusNotifierItem support')
 install=th-linux-lcd.install
-source=("$pkgname::git+$url.git#tag=v$pkgver")
+# Builds the commit checked out next to this file, so `git pull && makepkg -si`
+# always installs the current version. Uncommitted changes are not included.
+source=("$pkgname::git+file://$startdir")
 sha256sums=('SKIP')
+
+pkgver() {
+    cd "$pkgname"
+    # 0.1.0.r12.g7e2f353: 12 commits after tag v0.1.0. Without tags: the Cargo.toml version.
+    git describe --long --tags --match 'v[0-9]*' 2>/dev/null | sed 's/^v//; s/-/.r/; s/-/./' | grep . ||
+        printf '%s.r%s.g%s\n' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" \
+            "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
 
 prepare() {
     cd "$pkgname"

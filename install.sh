@@ -88,7 +88,8 @@ check_rust() {
     # shellcheck source=/dev/null
     [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
     local have_ver=""
-    have rustc && have_ver=$(rustc --version | awk '{print $2}')
+    # rustup's rustc fails when no default toolchain is set; treat that as "not found".
+    have rustc && have_ver=$(rustc --version 2>/dev/null | awk '{print $2}' || true)
 
     if [ -n "$have_ver" ] && version_ge "$have_ver" "$MIN_RUST"; then
         ok "Rust $have_ver"
@@ -132,7 +133,7 @@ install_binary() {
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;
         *)
-            warn "~/.local/bin is not in your PATH. Add this to your shell profile:"
+            warn "$BIN_DIR is not in your PATH. Add this to your shell profile:"
             warn "  export PATH=\"\$HOME/.local/bin:\$PATH\""
             ;;
     esac

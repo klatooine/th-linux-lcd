@@ -6,11 +6,11 @@ The boot animation plays automatically when the device is powered on, before the
 
 ## How it works
 
-1. **Import**: A GIF is selected. Python/Pillow extracts up to 40 frames and encodes them as 480×480 JPEGs with 4:2:0 subsampling.
+1. **Import**: A GIF is selected. Python/Pillow samples up to 40 frames by time and encodes them as 480×480 JPEGs with 4:2:0 subsampling.
 2. **Build container**: The frames are packed into the `Update_Boot_GIF` binary format with a checksum header, frame table, and trailer.
 3. **Validate**: The daemon checks the container byte-for-byte (magic, header fields, checksum, 40 frames, timing ≥ 80 ms, every frame table entry, every frame is a JPEG, trailer) and that it is at most 1.25 MiB. An invalid container is refused before any USB traffic.
 4. **Upload**: The daemon transmits it using the kind=1 upload protocol. INIT and every chunk must be acknowledged; on any failure the upload stops and the commit is **not** sent.
-5. **Flash**: CMD `0x14` triggers the device to burn the data to the boot flash slot, then `Finalize` (CMD `0x82`). The daemon then waits 30 s without talking to the device (status **WRITING FLASH**) before reporting success. Stopping the daemon during this time is deferred until it finishes.
+5. **Flash**: CMD `0x14` triggers the device to burn the data to the boot flash slot, then `Finalize` (CMD `0x82`). The daemon then waits 30 s without talking to the device (status **WRITING FLASH**) before reporting the result. Unplugging the cooler, or an error after the commit, is reported as a failure. Stopping the daemon during this time is deferred until it finishes.
 6. **Result**: Power cycle the device — the animation plays before the OS connects.
 
 ---
@@ -26,6 +26,7 @@ The boot animation plays automatically when the device is powered on, before the
 | Encoding quality | 75, stepped down (to 20) until each frame ≤ 31 KiB |
 | Frames | exactly 40 (shorter GIFs are padded by repeating the last frame) |
 | Max container size | 1.25 MiB (app limit; known-good container is 1,238,420 bytes) |
+| Min FPS | 5 fps (slowest rate used so far), so a GIF longer than 8 s plays faster than the original |
 | Max FPS | **12.5 fps** (timing byte ≥ 80 ms — firmware rejects faster containers) |
 
 > The subsampling is opposite to standby images. Boot frames must use 4:2:0; standby images must use 4:4:4.
@@ -110,7 +111,7 @@ The boot upload uses the same chunked protocol as standby (kind=0) with two diff
 
 ## Rotation
 
-The global screen rotation (see [animation-streaming.md](animation-streaming.md#rotation)) is baked into the container. `boot.json` records the rotation each container was built at (`rotation`) and the source GIF (`source_gif`). When you write a boot animation and the global rotation has changed since it was built, the GUI first rebuilds the container from the source GIF with the new angle applied during Pillow resizing:
+The global screen rotation (see [animation-streaming.md](animation-streaming.md#rotation)) is baked into the container. `boot.json` records the rotation each container was built at (`rotation`) and the source GIF (`source_gif`). When you write a boot animation and the global rotation has changed since it was built, the GUI first builds a new container from the library's copy of the source GIF with the new angle applied during Pillow resizing:
 
 ```python
 frame.rotate(-rotation, expand=False)
@@ -134,4 +135,4 @@ It uses the same container builder, validation and upload code as the app, print
 
 ## Storage
 
-Containers are stored at `~/.local/share/th-linux-lcd/boot/<uuid>.bootanim`. The source GIF path is kept in `boot.json` for rotation re-encoding.
+Containers are stored at `~/.local/share/th-linux-lcd/boot/<uuid>.bootanim`. A copy of the source GIF is kept next to it as `<uuid>.gif` for rebuilding at another rotation. The rebuilt container replaces the old one only after it has been written to the device.

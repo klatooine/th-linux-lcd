@@ -55,18 +55,21 @@ pub struct Error {
     pub msg: String,
     /// The handle is unusable (unplugged / I/O error) and should be dropped.
     pub device_gone: bool,
+    /// The boot commit was already sent (or may have been), so the device can be
+    /// writing flash right now: leave it alone for `shared::BOOT_FLASH_SETTLE`.
+    pub flash_started: bool,
 }
 
 impl Error {
     fn other(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into(), device_gone: false }
+        Self { msg: msg.into(), device_gone: false, flash_started: false }
     }
 }
 
 impl From<rusb::Error> for Error {
     fn from(e: rusb::Error) -> Self {
         let device_gone = matches!(e, rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::NotFound);
-        Self { msg: e.to_string(), device_gone }
+        Self { msg: e.to_string(), device_gone, flash_started: false }
     }
 }
 
@@ -211,7 +214,8 @@ pub fn read_coolant_temp(dev: &Handle) -> Result<(Option<f32>, [u8; 16])> {
 /// `shared::validate_boot_container`). Every step up to the last chunk must be
 /// acknowledged by the device; on any failure the upload stops and the boot
 /// commit is never sent. For the boot slot the device keeps writing flash for
-/// roughly `shared::BOOT_FLASH_SETTLE` after this returns.
+/// roughly `shared::BOOT_FLASH_SETTLE` after this returns `Ok`, or an error with
+/// `flash_started` set.
 pub fn upload(dev: &Handle, slot: Slot, data: &[u8]) -> Result<()> {
     let size = u32::try_from(data.len()).map_err(|_| Error::other("payload too large"))?;
     if size == 0 {
@@ -253,15 +257,24 @@ pub fn upload(dev: &Handle, slot: Slot, data: &[u8]) -> Result<()> {
     }
 
     if slot == Slot::Boot {
-        // Commit: the device burns the uploaded data to the boot slot.
-        // Fire-and-forget — the device sends no reply.
-        let mut p = ctrl_packet(CMD_COMMIT, 1, FLAG_FIRST);
-        p[4] = COMMIT_ARG;
-        write_all(dev, EP_CTRL_OUT, &p)?;
-        let mut r = [0u8; CTRL_PKT];
-        let _ = dev.read_interrupt(EP_CTRL_IN, &mut r, Duration::from_millis(500));
+        return commit_boot(dev).map_err(|e| Error { flash_started: true, ..e });
     }
+    finalize(dev)
+}
 
+/// Have the device burn the uploaded data to the boot slot, then finalize.
+fn commit_boot(dev: &Handle) -> Result<()> {
+    // Commit: the device burns the uploaded data to the boot slot.
+    // Fire-and-forget — the device sends no reply.
+    let mut p = ctrl_packet(CMD_COMMIT, 1, FLAG_FIRST);
+    p[4] = COMMIT_ARG;
+    write_all(dev, EP_CTRL_OUT, &p)?;
+    let mut r = [0u8; CTRL_PKT];
+    let _ = dev.read_interrupt(EP_CTRL_IN, &mut r, Duration::from_millis(500));
+    finalize(dev)
+}
+
+fn finalize(dev: &Handle) -> Result<()> {
     write_all(dev, EP_CTRL_OUT, &ctrl_packet(CMD_FINALIZE, 1, FLAG_FIRST))?;
     if let Err(e) = expect_ack(dev, CMD_FINALIZE) {
         eprintln!("[usb] finalize: {e} (data already sent)");
