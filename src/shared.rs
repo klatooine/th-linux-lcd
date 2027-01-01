@@ -214,6 +214,9 @@ pub struct DaemonStatus {
     /// The device is still writing a boot animation to flash.
     #[serde(default)]
     pub flash_busy: bool,
+    /// The screen was turned off (the device cannot be asked).
+    #[serde(default)]
+    pub screen_off: bool,
     #[serde(default)]
     pub metrics: Metrics,
     #[serde(default)]
@@ -329,11 +332,11 @@ impl OverlayStyle {
 
     pub fn name(self) -> &'static str {
         match self {
-            OverlayStyle::Terminal => "TERMINAL",
-            OverlayStyle::RetroClock => "RETRO",
-            OverlayStyle::HeavyMetal => "METAL",
-            OverlayStyle::Kawaii => "KAWAII",
-            OverlayStyle::Saiyan => "SAIYAN",
+            OverlayStyle::Terminal => "Terminal",
+            OverlayStyle::RetroClock => "Retro",
+            OverlayStyle::HeavyMetal => "Metal",
+            OverlayStyle::Kawaii => "Kawaii",
+            OverlayStyle::Saiyan => "Saiyan",
         }
     }
 }
@@ -469,6 +472,7 @@ pub struct BootAnim {
 
 // ── Persistence ───────────────────────────────────────────────────────────────
 
+const ITEMS_JSON: &str = "library.json";
 const VIDEOS_JSON: &str = "videos.json";
 const STANDBY_JSON: &str = "standby.json";
 const BOOT_JSON: &str = "boot.json";
@@ -516,6 +520,14 @@ fn load_list<T: DeserializeOwned>(path: &Path) -> (Vec<T>, Option<String>) {
 fn save_list<T: Serialize>(path: &Path, items: &[T]) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(items).map_err(|e| e.to_string())?;
     write_atomic(path, &json)
+}
+
+pub fn load_items(data: &Path) -> (Vec<crate::library::Item>, Option<String>) {
+    load_list(&data.join(ITEMS_JSON))
+}
+
+pub fn save_items(data: &Path, items: &[crate::library::Item]) -> Result<(), String> {
+    save_list(&data.join(ITEMS_JSON), items)
 }
 
 pub fn load_videos(data: &Path) -> (Vec<Video>, Option<String>) {

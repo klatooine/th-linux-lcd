@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod import;
+pub mod library;
 pub mod metrics;
 pub mod notify;
 pub mod overlay;

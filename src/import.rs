@@ -8,6 +8,7 @@ use crate::shared::{
     self, BOOT_FRAMES, BOOT_FRAME_BUDGET, MAX_STANDBY_BYTES, MAX_STREAM_FRAMES, MIN_BOOT_TIMING_MS,
     STREAM_FRAME_BUDGET, STREAM_MIN_FRAME_MS,
 };
+use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -16,7 +17,70 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-/// argv: src out_dir max_frames budget min_ms  →  stdout: {"n": int, "fps": float}
+/// How a picture that is not square becomes the square LCD image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum Fit {
+    /// Distort it (what versions before the shared library did).
+    #[default]
+    Stretch,
+    /// Show all of it, with black bars.
+    Whole,
+    /// Fill the square and cut off the rest; 0 keeps the left/top, 1 the right/bottom.
+    Fill { x: f32, y: f32 },
+}
+
+impl Fit {
+    /// As the scripts take it (always the last argument).
+    fn arg(self) -> String {
+        match self {
+            Fit::Stretch => "stretch".into(),
+            Fit::Whole => "whole".into(),
+            Fit::Fill { x, y } => format!("{}:{}", x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)),
+        }
+    }
+}
+
+/// Put before every script that makes LCD images: `fit(image)`.
+const FIT_SCRIPT: &str = r#"
+def fit(im):
+    import sys
+    from PIL import Image, ImageOps
+    im = ImageOps.exif_transpose(im)  # phone photos store their orientation as a tag
+    mode, size = sys.argv[-1], (480, 480)
+    if mode == 'stretch':
+        return im.resize(size, Image.LANCZOS)
+    if mode == 'whole':
+        return ImageOps.pad(im, size, Image.LANCZOS, color=(0, 0, 0))
+    x, y = mode.split(':')
+    return ImageOps.fit(im, size, Image.LANCZOS, centering=(float(x), float(y)))
+"#;
+
+/// argv: src dest  →  stdout: {"n": int}. First frame, for the crop dialog.
+const PEEK_SCRIPT: &str = r#"
+import json, sys
+from PIL import Image, ImageOps
+img = Image.open(sys.argv[1])
+n = getattr(img, 'n_frames', 1)
+img.seek(0)
+img = ImageOps.exif_transpose(img).convert('RGB')
+img.thumbnail((640, 640), Image.LANCZOS)
+img.save(sys.argv[2], 'PNG')
+print(json.dumps({"n": n}))
+"#;
+
+/// argv: frames_dir count fps dest. Frames are f00001.jpg …
+const TO_GIF_SCRIPT: &str = r#"
+import os, sys
+from PIL import Image
+src, n, fps, dest = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+frames = [Image.open(os.path.join(src, f'f{i:05}.jpg')).convert('RGB') for i in range(1, n + 1)]
+tmp = dest + '.tmp'
+frames[0].save(tmp, 'GIF', save_all=True, append_images=frames[1:], duration=round(1000 / fps), loop=0)
+os.replace(tmp, dest)
+"#;
+
+/// argv: src out_dir max_frames budget min_ms fit  →  stdout: {"n": int, "fps": float}
 ///
 /// Quality: as high as fits in 16 KB, but never below 25 unless the frame would
 /// exceed `budget`.
@@ -43,7 +107,7 @@ for k in range(n):
 written = 0
 for i in sorted(uses):
     img.seek(i)
-    frame = img.convert('RGB').resize((480, 480), Image.LANCZOS)
+    frame = fit(img.convert('RGB'))
     q = 75
     while True:
         b = io.BytesIO()
@@ -61,7 +125,7 @@ fps = 1000.0 * n / duration
 print(json.dumps({"n": written, "fps": fps}))
 "#;
 
-/// argv: src dest budget rotation  — first frame, 480×480, rotated clockwise,
+/// argv: src dest budget rotation fit  — first frame, 480×480, rotated clockwise,
 /// 4:4:4, written atomically.
 const STANDBY_SCRIPT: &str = r#"
 import io, os, sys
@@ -69,8 +133,7 @@ from PIL import Image, ImageOps
 src, dest, budget, rotation = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 img = Image.open(src)
 img.seek(0)
-img = ImageOps.exif_transpose(img)  # phone photos store their orientation as a tag
-img = img.convert('RGB').resize((480, 480), Image.LANCZOS)
+img = fit(img.convert('RGB'))
 if rotation:
     img = img.rotate(-rotation, expand=False)
 q = 85
@@ -88,7 +151,7 @@ with open(tmp, 'wb') as f:
 os.replace(tmp, dest)
 "#;
 
-/// argv: src tmp_dir rotation frames budget min_ms  →  {"n": int, "fps": float}
+/// argv: src tmp_dir rotation frames budget min_ms fit  →  {"n": int, "fps": float}
 /// Frames are f00000.jpg … (0-based), 4:2:0, padded to `frames` by repeating the last.
 /// Never slower than 5 fps (the slowest rate seen working), so a GIF longer than
 /// 8 s is shown whole but speeded up.
@@ -117,7 +180,7 @@ for k in range(n):
 written = 0
 for i in sorted(uses):
     img.seek(i)
-    r = img.convert('RGB').resize((480, 480), Image.LANCZOS)
+    r = fit(img.convert('RGB'))
     if rotation:
         r = r.rotate(-rotation, expand=False)
     q = 75
@@ -229,6 +292,31 @@ fn run_python(script: &str, args: &[&OsStr], ctl: &Control, timeout: Duration) -
     Err(stderr.trim().lines().last().unwrap_or("python3 failed").to_string())
 }
 
+fn with_fit(script: &str) -> String {
+    format!("{FIT_SCRIPT}{script}")
+}
+
+/// First frame of a GIF or picture (at most 640 px wide or high) and its frame count.
+pub fn peek(src: &Path) -> Result<(image::RgbImage, usize), String> {
+    let tmp = std::env::temp_dir().join(format!("th-lcd-peek-{}.png", uuid::Uuid::new_v4()));
+    let out = run_python(PEEK_SCRIPT, &[src.as_os_str(), tmp.as_os_str()], &Control::default(), IMPORT_TIMEOUT);
+    let png = fs::read(&tmp);
+    let _ = fs::remove_file(&tmp);
+    let (n, _) = parse_n_fps(&out?)?;
+    let img = image::load_from_memory(&png.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok((img.to_rgb8(), n))
+}
+
+/// Rebuild a GIF at `dest` from extracted streaming frames.
+pub fn gif_from_frames(dir: &Path, count: usize, fps: f32, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let (count, fps) = (count.to_string(), shared::sanitize_fps(fps).unwrap_or(15.0).to_string());
+    let args = [dir.as_os_str(), OsStr::new(&count), OsStr::new(&fps), dest.as_os_str()];
+    run_python(TO_GIF_SCRIPT, &args, &Control::default(), IMPORT_TIMEOUT).map(drop)
+}
+
 fn parse_n_fps(stdout: &str) -> Result<(usize, f32), String> {
     let v: serde_json::Value = serde_json::from_str(stdout).map_err(|e| format!("unexpected importer output: {e}"))?;
     let n = v["n"].as_u64().ok_or("importer reported no frame count")? as usize;
@@ -247,15 +335,16 @@ impl Drop for TempDir {
 
 /// Extract up to `MAX_STREAM_FRAMES` streaming frames from a GIF into
 /// `out_dir`. On failure `out_dir` is removed.
-pub fn import_video(src: &Path, out_dir: &Path, ctl: &Control) -> Result<(usize, f32), String> {
+pub fn import_video(src: &Path, out_dir: &Path, fit: Fit, ctl: &Control) -> Result<(usize, f32), String> {
     let result = run_python(
-        VIDEO_SCRIPT,
+        &with_fit(VIDEO_SCRIPT),
         &[
             src.as_os_str(),
             out_dir.as_os_str(),
             OsStr::new(&MAX_STREAM_FRAMES.to_string()),
             OsStr::new(&STREAM_FRAME_BUDGET.to_string()),
             OsStr::new(&STREAM_MIN_FRAME_MS.to_string()),
+            OsStr::new(&fit.arg()),
         ],
         ctl,
         IMPORT_TIMEOUT,
@@ -270,11 +359,12 @@ pub fn import_video(src: &Path, out_dir: &Path, ctl: &Control) -> Result<(usize,
 
 /// Convert any image (first frame) to a 480×480 standby JPEG at `dest`,
 /// rotated clockwise by `rotation` degrees (0 when importing into the library).
-pub fn import_standby(src: &Path, dest: &Path, rotation: i32, ctl: &Control) -> Result<(), String> {
+pub fn import_standby(src: &Path, dest: &Path, rotation: i32, fit: Fit, ctl: &Control) -> Result<(), String> {
     let budget = MAX_STANDBY_BYTES.to_string();
     let rotation = shared::normalize_rotation(rotation).to_string();
-    let args = [src.as_os_str(), dest.as_os_str(), OsStr::new(&budget), OsStr::new(&rotation)];
-    run_python(STANDBY_SCRIPT, &args, ctl, IMPORT_TIMEOUT)?;
+    let fit = fit.arg();
+    let args = [src.as_os_str(), dest.as_os_str(), OsStr::new(&budget), OsStr::new(&rotation), OsStr::new(&fit)];
+    run_python(&with_fit(STANDBY_SCRIPT), &args, ctl, IMPORT_TIMEOUT)?;
     let data = fs::read(dest).map_err(|e| e.to_string())?;
     shared::validate_standby_jpeg(&data).inspect_err(|_| {
         let _ = fs::remove_file(dest);
@@ -287,6 +377,7 @@ pub fn build_boot_from_gif(
     src: &Path,
     rotation: i32,
     out_path: &Path,
+    fit: Fit,
     ctl: &Control,
 ) -> Result<(usize, f32, String), String> {
     let mut tmp_name = out_path.file_name().unwrap_or_default().to_os_string();
@@ -295,7 +386,7 @@ pub fn build_boot_from_gif(
     let _ = fs::remove_dir_all(&tmp.0);
 
     let stdout = run_python(
-        BOOT_SCRIPT,
+        &with_fit(BOOT_SCRIPT),
         &[
             src.as_os_str(),
             tmp.0.as_os_str(),
@@ -303,6 +394,7 @@ pub fn build_boot_from_gif(
             OsStr::new(&BOOT_FRAMES.to_string()),
             OsStr::new(&BOOT_FRAME_BUDGET.to_string()),
             OsStr::new(&MIN_BOOT_TIMING_MS.to_string()),
+            OsStr::new(&fit.arg()),
         ],
         ctl,
         IMPORT_TIMEOUT,
@@ -358,7 +450,7 @@ mod tests {
         let (src, out) = (dir.0.join("a.gif"), dir.0.join("out"));
         gif(&src, durations);
         let ctl = Control::default();
-        let (n, fps) = import_video(&src, &out, &ctl).unwrap();
+        let (n, fps) = import_video(&src, &out, Fit::Stretch, &ctl).unwrap();
         assert_eq!(ctl.percent(), 100);
         assert_eq!(fs::read_dir(&out).unwrap().count(), n);
         let frame = |i| grey(&fs::read(shared::frame_file(&out, i)).unwrap());
@@ -396,7 +488,7 @@ mod tests {
         let dir = temp();
         let (src, out) = (dir.0.join("a.gif"), dir.0.join("a.bootanim"));
         gif(&src, "[50] * 79");
-        let (n, fps, thumb) = build_boot_from_gif(&src, 90, &out, &Control::default()).unwrap();
+        let (n, fps, thumb) = build_boot_from_gif(&src, 90, &out, Fit::Stretch, &Control::default()).unwrap();
         assert_eq!(n, BOOT_FRAMES);
         assert!((n as f32 / fps - 3.95).abs() < 0.01, "{fps} fps");
         assert!(!thumb.is_empty());
@@ -415,7 +507,7 @@ mod tests {
             "import sys\nfrom PIL import Image\ni = Image.new('L', (400, 200))\ni.paste(255, (0, 0, 200, 200))\n\
              e = Image.Exif()\ne[274] = 6\ni.save(sys.argv[1], exif=e)",
         );
-        import_standby(&src, &out, 0, &Control::default()).unwrap();
+        import_standby(&src, &out, 0, Fit::Stretch, &Control::default()).unwrap();
         let img = image::open(&out).unwrap().to_luma8();
         assert!(img.get_pixel(240, 60).0[0] > 240 && img.get_pixel(240, 420).0[0] < 15);
     }
