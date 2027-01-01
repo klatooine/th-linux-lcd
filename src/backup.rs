@@ -87,11 +87,6 @@ impl Restored {
     }
 }
 
-/// Where a restored boot animation's source GIF is kept.
-pub fn boot_source(data: &Path, id: &str) -> PathBuf {
-    shared::boot_dir(data).join(format!("{id}.gif"))
-}
-
 fn standby_file(data: &Path, id: &str) -> PathBuf {
     shared::standby_dir(data).join(format!("{id}.jpg"))
 }
@@ -243,7 +238,7 @@ fn entry_target(name: &str, root: &Path, wanted: &HashSet<String>) -> Option<(Pa
                 return Some((boot_file(root, id), MAX_BOOT_BYTES));
             }
             let id = file.strip_suffix(".gif").filter(|id| known(id))?;
-            Some((boot_source(root, id), MAX_GIF_BYTES))
+            Some((shared::boot_source(root, id), MAX_GIF_BYTES))
         }
         _ => None,
     }
@@ -371,9 +366,9 @@ pub fn import(data: &Path, src: &Path) -> Result<Restored, String> {
             let path = boot_file(data, &a.id);
             move_into(&staged, &path)?;
             a.path = path.display().to_string();
-            let source = boot_source(&stage.0, &a.id);
+            let source = shared::boot_source(&stage.0, &a.id);
             if source_ok(&source) {
-                let kept = boot_source(data, &a.id);
+                let kept = shared::boot_source(data, &a.id);
                 move_into(&source, &kept)?;
                 a.source_gif = kept.display().to_string();
             }
