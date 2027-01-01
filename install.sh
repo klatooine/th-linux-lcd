@@ -4,6 +4,8 @@
 # app for the current user.
 #
 #   bash install.sh              install or upgrade
+#   bash install.sh --update     upgrade an existing install without sudo
+#                                (used by the app's own updater)
 #   bash install.sh --uninstall  remove everything except your library data
 
 set -euo pipefail
@@ -25,6 +27,8 @@ OLD_RULE="/etc/udev/rules.d/99-thermaltake-lcd.rules"
 
 have() { command -v "$1" &>/dev/null; }
 version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
+UPDATE=0   # 1 = unattended upgrade: no sudo, no prompts
+
 user_systemd() { systemctl --user show-environment &>/dev/null; }
 
 # ── Detect distro ──────────────────────────────────────────────────────────────
@@ -54,7 +58,7 @@ install_deps() {
 
     case "$distro" in
         arch)
-            local pkgs=(base-devel libusb pkgconf python-pillow zenity)
+            local pkgs=(base-devel git libusb pkgconf python-pillow zenity)
             # 'rust' conflicts with 'rustup'; only add it when no toolchain exists.
             have cargo || pkgs+=(rust)
             sudo pacman -S --needed --noconfirm "${pkgs[@]}"
@@ -62,22 +66,22 @@ install_deps() {
         debian)
             # Distro Rust is usually too old; check_rust installs rustup if needed.
             sudo apt-get update -qq
-            sudo apt-get install -y build-essential pkg-config curl libusb-1.0-0-dev python3-pil zenity
+            sudo apt-get install -y build-essential git pkg-config curl libusb-1.0-0-dev python3-pil zenity
             ;;
         fedora)
-            sudo dnf install -y gcc pkgconf-pkg-config curl libusb1-devel python3-pillow zenity cargo rust
+            sudo dnf install -y gcc git pkgconf-pkg-config curl libusb1-devel python3-pillow zenity cargo rust
             ;;
         suse)
-            sudo zypper install -y gcc pkg-config curl libusb-1_0-devel python3-Pillow zenity
+            sudo zypper install -y gcc git pkg-config curl libusb-1_0-devel python3-Pillow zenity
             ;;
         ostree)
             warn "Immutable system (rpm-ostree) detected. Layer the dependencies first, then re-run:"
-            warn "  rpm-ostree install libusb1-devel python3-pillow zenity gcc && systemctl reboot"
+            warn "  rpm-ostree install libusb1-devel python3-pillow zenity gcc git && systemctl reboot"
             have pkg-config && python3 -c 'import PIL' 2>/dev/null || error "Dependencies missing."
             ;;
         *)
             warn "Unknown distro. Make sure these are installed, then re-run:"
-            warn "  C compiler, pkg-config, libusb-1.0 (dev headers), python3, Pillow, zenity, curl"
+            warn "  C compiler, pkg-config, libusb-1.0 (dev headers), python3, Pillow, zenity, curl, git"
             ;;
     esac
 }
@@ -88,7 +92,8 @@ check_rust() {
     # shellcheck source=/dev/null
     [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
     local have_ver=""
-    have rustc && have_ver=$(rustc --version | awk '{print $2}')
+    # rustup's rustc fails when no default toolchain is set; treat that as "not found".
+    have rustc && have_ver=$(rustc --version 2>/dev/null | awk '{print $2}' || true)
 
     if [ -n "$have_ver" ] && version_ge "$have_ver" "$MIN_RUST"; then
         ok "Rust $have_ver"
@@ -98,6 +103,8 @@ check_rust() {
     if have rustup; then
         warn "Rust ${have_ver:-not found} is older than $MIN_RUST; installing the stable toolchain via rustup..."
         rustup toolchain install stable --profile minimal
+    elif [ "$UPDATE" = 1 ]; then
+        error "This version needs Rust $MIN_RUST or newer. Run 'git pull && bash install.sh' in your clone of the repository."
     else
         warn "Rust ${have_ver:-not found} is older than $MIN_RUST."
         info "Installing a user-local toolchain with rustup (https://rustup.rs) into ~/.cargo ..."
@@ -114,7 +121,9 @@ check_rust() {
 
 build() {
     info "Building (release)..."
-    cargo build --release --locked --bin th-linux-lcd
+    local low_priority=()
+    [ "$UPDATE" = 1 ] && low_priority=(nice -n 10)
+    "${low_priority[@]}" cargo build --release --locked --target-dir target --bin th-linux-lcd
     ok "Build complete: $(du -sh target/release/th-linux-lcd | cut -f1) binary"
 }
 
@@ -132,7 +141,7 @@ install_binary() {
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;
         *)
-            warn "~/.local/bin is not in your PATH. Add this to your shell profile:"
+            warn "$BIN_DIR is not in your PATH. Add this to your shell profile:"
             warn "  export PATH=\"\$HOME/.local/bin:\$PATH\""
             ;;
     esac
@@ -140,9 +149,13 @@ install_binary() {
 
 # ── systemd user service ───────────────────────────────────────────────────────
 
-install_service() {
+write_service() {
     mkdir -p "$SVC_DIR"
     sed 's|^ExecStart=/usr/bin/|ExecStart=%h/.local/bin/|' th-linux-lcd.service > "$SVC_DIR/th-linux-lcd.service"
+}
+
+install_service() {
+    write_service
     if user_systemd; then
         systemctl --user daemon-reload
         systemctl --user enable th-linux-lcd
@@ -173,26 +186,39 @@ install_desktop() {
 
 # ── Tray icon (XDG autostart) ──────────────────────────────────────────────────
 
-install_tray() {
+write_tray_entry() {
     mkdir -p "$AUTOSTART_DIR"
     local exec_path="$BIN_DIR/th-linux-lcd"
     exec_path=${exec_path//\\/\\\\}
     exec_path=${exec_path//&/\\&}
     exec_path=${exec_path//|/\\|}
     sed "s|^Exec=th-linux-lcd|Exec=\"$exec_path\"|" pkg/th-linux-lcd-tray.desktop > "$AUTOSTART_DIR/th-linux-lcd-tray.desktop"
+}
+
+install_tray() {
+    write_tray_entry
     ok "Tray icon will start at login (remove $AUTOSTART_DIR/th-linux-lcd-tray.desktop to disable)"
 
     # (Re)start it now so an upgrade picks up the new binary.
     restart_tray
 }
 
-# Stop only our tray process (never the daemon or GUI).
-stop_tray() {
+# PIDs of our tray process (never the daemon or GUI).
+tray_pids() {
     local pid
     for pid in $(pgrep -u "$(id -u)" -x th-linux-lcd || true); do
         if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- ' --tray'; then
-            kill "$pid" 2>/dev/null || true
+            echo "$pid"
         fi
+    done
+}
+
+tray_running() { [ -n "$(tray_pids)" ]; }
+
+stop_tray() {
+    local pid
+    for pid in $(tray_pids); do
+        kill "$pid" 2>/dev/null || true
     done
 }
 
@@ -217,6 +243,33 @@ install_udev() {
     ok "udev rule installed (access is granted to the logged-in user; no group or re-login needed)"
 }
 
+# ── Unattended update ──────────────────────────────────────────────────────────
+
+# Upgrade an existing install as the current user. Anything that needs root
+# stops here, before the installed version is touched.
+update() {
+    [ -x "$BIN_DIR/th-linux-lcd" ] || error "th-linux-lcd is not installed in $BIN_DIR. Run 'bash install.sh' first."
+    cmp -s "pkg/$RULE_NAME" "/etc/udev/rules.d/$RULE_NAME" \
+        || error "This version changes the USB permission rule, which needs sudo. Run 'git pull && bash install.sh' in your clone of the repository."
+
+    check_rust
+    build
+    install_binary
+    install_desktop
+
+    # Keep the user's choices: only refresh the service and tray if they are set up.
+    if [ -f "$SVC_DIR/th-linux-lcd.service" ]; then
+        write_service
+        if user_systemd; then
+            systemctl --user daemon-reload
+            systemctl --user try-restart th-linux-lcd
+        fi
+    fi
+    [ -f "$AUTOSTART_DIR/th-linux-lcd-tray.desktop" ] && write_tray_entry
+    if tray_running; then restart_tray; fi
+    ok "Update complete."
+}
+
 # ── Uninstall ──────────────────────────────────────────────────────────────────
 
 uninstall() {
@@ -228,6 +281,7 @@ uninstall() {
     rm -f "$BIN_DIR/th-linux-lcd" "$SVC_DIR/th-linux-lcd.service" \
           "$APPS_DIR/th-linux-lcd.desktop" "$ICON_DIR/th-linux-lcd.svg" \
           "$AUTOSTART_DIR/th-linux-lcd-tray.desktop"
+    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/th-linux-lcd/update"
     user_systemd && systemctl --user daemon-reload || true
     sudo rm -f "/etc/udev/rules.d/$RULE_NAME" "$OLD_RULE"
     sudo udevadm control --reload-rules
@@ -243,8 +297,9 @@ main() {
 
     case "${1:-}" in
         --uninstall) uninstall; return ;;
+        --update) UPDATE=1; update; return ;;
         "") ;;
-        *) error "Unknown option: $1 (use --uninstall to remove)" ;;
+        *) error "Unknown option: $1 (use --update or --uninstall)" ;;
     esac
 
     echo ""

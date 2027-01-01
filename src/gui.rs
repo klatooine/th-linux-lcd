@@ -10,17 +10,18 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use th_linux_lcd::backup::{self, Exported, Restored};
-use th_linux_lcd::import;
+use th_linux_lcd::import::{self, Control};
 use th_linux_lcd::overlay::{self, Layer};
 use th_linux_lcd::shared::{
     self, daemon_cmd, decode_thumbnail, frame_file, frames_dir, make_thumbnail, rotated_frames_dir, socket_path,
     BootAnim, Cmd, DaemonStatus, OnDevice, OverlaySettings, OverlayStyle, Resp, StandbyImage, Stat, Video,
     OVERLAY_BOTTOM, OVERLAY_SIZE_RANGE, OVERLAY_TOP, OVERLAY_VERTICAL_RANGE,
 };
+use th_linux_lcd::update;
 use uuid::Uuid;
 
 // ── Palette ───────────────────────────────────────────────────────────────────
@@ -188,6 +189,15 @@ fn card_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(16.0))
 }
 
+/// Dim the app behind a dialog and swallow clicks on it.
+fn dim_backdrop(ctx: &egui::Context, id: &str) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new(id)).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(160));
+        ui.allocate_rect(screen, Sense::click());
+    });
+}
+
 fn draw_circle_image(painter: &egui::Painter, center: Pos2, radius: f32, tex_id: egui::TextureId) {
     let n = 64u32;
     let mut mesh = egui::Mesh::with_texture(tex_id);
@@ -343,6 +353,42 @@ enum BgDone {
 struct BgTask {
     rx: Receiver<BgDone>,
     label: String,
+    /// Progress and cancelling, for imports only (a flash write can't be cancelled).
+    import: Option<Arc<Control>>,
+}
+
+/// Results of daemon commands and of starting the daemon, sent to the UI thread.
+enum Event {
+    /// A quick command finished; the text is shown on success.
+    Sent(Result<(), String>, Option<&'static str>),
+    DaemonStarted(Result<(), String>, Option<Child>),
+}
+
+/// A daemon command and the status text to show once it succeeds.
+type QueuedCmd = (Cmd, Option<&'static str>);
+
+/// Runs quick daemon commands in order on their own thread, so a busy daemon
+/// (e.g. during an upload) never freezes the window.
+fn start_cmd_worker(events: Sender<Event>, ctx: egui::Context) -> Sender<QueuedCmd> {
+    let (tx, rx) = channel::<QueuedCmd>();
+    std::thread::spawn(move || {
+        for (cmd, done_msg) in rx {
+            if events.send(Event::Sent(run_cmd(&cmd), done_msg)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    tx
+}
+
+/// Send a command that is answered with `Ok` and wait for the answer.
+fn run_cmd(cmd: &Cmd) -> Result<(), String> {
+    match daemon_cmd(cmd)? {
+        Resp::Ok => Ok(()),
+        Resp::Err { msg } => Err(msg),
+        Resp::Status(_) => Err("unexpected reply from daemon".into()),
+    }
 }
 
 /// An action awaiting confirmation in a dialog.
@@ -350,6 +396,76 @@ enum Confirm {
     Upload { what: &'static str, done_msg: &'static str, target: UploadTarget },
     Delete { tab: Tab, id: String, name: String },
     ImportBackup,
+}
+
+/// Update banner and dialog.
+struct Updates {
+    prefs: update::Prefs,
+    state: update::State,
+    last_reload: Instant,
+    /// A "check now" in progress.
+    checking: Option<Receiver<Result<update::State, String>>>,
+    /// Result of the last "check now" or install click.
+    message: String,
+    dialog_open: bool,
+    /// Banner closed for this version until the next start.
+    dismissed: Option<update::Version>,
+}
+
+impl Updates {
+    fn new(data: &Path) -> Self {
+        Self {
+            prefs: update::load_prefs(data),
+            state: update::State::load(),
+            last_reload: Instant::now(),
+            checking: None,
+            message: String::new(),
+            dialog_open: false,
+            dismissed: None,
+        }
+    }
+
+    fn poll(&mut self) {
+        if let Some(rx) = &self.checking {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.checking = None;
+                    self.message = match result {
+                        Ok(state) => {
+                            self.state = state;
+                            match self.state.available() {
+                                Some(_) => String::new(),
+                                None => "You have the newest version.".into(),
+                            }
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    };
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.checking = None,
+            }
+        }
+        if self.last_reload.elapsed() >= STATUS_POLL {
+            self.last_reload = Instant::now();
+            self.state = update::State::load();
+        }
+    }
+
+    fn check_now(&mut self) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check());
+        });
+        self.message.clear();
+        self.checking = Some(rx);
+    }
+
+    fn install(&mut self) {
+        self.message = match update::start_install() {
+            Ok(()) => String::new(),
+            Err(e) => format!("Error: {e}"),
+        };
+    }
 }
 
 pub struct App {
@@ -374,6 +490,12 @@ pub struct App {
     last_status_poll: Option<Instant>,
     daemon_connected: bool,
     daemon_child: Option<Child>,
+    starting_daemon: bool,
+    events: (Sender<Event>, Receiver<Event>),
+    cmd_queue: Sender<QueuedCmd>,
+    /// Commands queued or running.
+    cmds_pending: usize,
+    ctx: egui::Context,
     confirm: Option<Confirm>,
     instance: GuiInstance,
     /// Overlay layer for the animation preview, keyed by its text.
@@ -381,6 +503,7 @@ pub struct App {
     /// Overlay settings being edited but not yet confirmed by the daemon
     /// (e.g. while a slider is dragged), and when they last changed.
     overlay_edit: Option<(OverlaySettings, Instant)>,
+    updates: Updates,
 }
 
 fn daemon_reachable() -> bool {
@@ -414,11 +537,11 @@ fn zenity_file(args: &[&str]) -> Result<Option<PathBuf>, String> {
     Ok((!bytes.is_empty()).then(|| PathBuf::from(OsString::from_vec(bytes))))
 }
 
-fn import_video_task(data: &Path) -> Result<Option<Video>, String> {
+fn import_video_task(data: &Path, ctl: &Control) -> Result<Option<Video>, String> {
     let Some(src) = pick_file("Select GIF", "GIF | *.gif *.GIF")? else { return Ok(None) };
     let id = Uuid::new_v4().to_string();
     let out_dir = frames_dir(data, &id);
-    let (n, fps) = import::import_video(&src, &out_dir)?;
+    let (n, fps) = import::import_video(&src, &out_dir, ctl)?;
     Ok(Some(Video {
         name: file_stem(&src),
         source_path: src.display().to_string(),
@@ -430,14 +553,14 @@ fn import_video_task(data: &Path) -> Result<Option<Video>, String> {
     }))
 }
 
-fn import_standby_task(data: &Path) -> Result<Option<StandbyImage>, String> {
+fn import_standby_task(data: &Path, ctl: &Control) -> Result<Option<StandbyImage>, String> {
     let filter = "Images | *.jpg *.jpeg *.png *.gif *.JPG *.JPEG *.PNG *.GIF";
     let Some(src) = pick_file("Select Image", filter)? else { return Ok(None) };
     let dir = shared::standby_dir(data);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let id = Uuid::new_v4().to_string();
     let dest = dir.join(format!("{id}.jpg"));
-    import::import_standby(&src, &dest, 0)?;
+    import::import_standby(&src, &dest, 0, ctl)?;
     Ok(Some(StandbyImage {
         name: file_stem(&src),
         path: dest.display().to_string(),
@@ -446,17 +569,24 @@ fn import_standby_task(data: &Path) -> Result<Option<StandbyImage>, String> {
     }))
 }
 
-fn import_boot_task(data: &Path) -> Result<Option<BootAnim>, String> {
+fn import_boot_task(data: &Path, ctl: &Control) -> Result<Option<BootAnim>, String> {
     let Some(src) = pick_file("Select GIF for Boot Animation", "GIF | *.gif *.GIF")? else { return Ok(None) };
     let dir = shared::boot_dir(data);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let id = Uuid::new_v4().to_string();
     let out_path = dir.join(format!("{id}.bootanim"));
-    let (n, fps, thumbnail) = import::build_boot_from_gif(&src, 0, &out_path)?;
+    let (n, fps, thumbnail) = import::build_boot_from_gif(&src, 0, &out_path, ctl)?;
+    // Keep a copy: the original may be moved or deleted before the next rebuild.
+    let source = shared::boot_source(data, &id);
+    std::fs::copy(&src, &source).map_err(|e| {
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&source);
+        format!("could not copy the GIF: {e}")
+    })?;
     Ok(Some(BootAnim {
         name: file_stem(&src),
         path: out_path.display().to_string(),
-        source_gif: src.display().to_string(),
+        source_gif: source.display().to_string(),
         frame_count: n,
         fps,
         rotation: 0,
@@ -507,6 +637,86 @@ fn merge<T>(list: &mut Vec<T>, new: Vec<T>, id: impl Fn(&T) -> &str) {
             None => list.push(item),
         }
     }
+}
+
+/// Write a boot animation to the device with `send`, rebuilding it from its GIF
+/// first if it was built at another rotation. The rebuilt file replaces the one
+/// in the library only once it has been written, so the file always matches the
+/// rotation recorded for it. Returns the updated entry if it was rebuilt.
+fn write_boot_task(
+    data: &Path,
+    anim: &BootAnim,
+    rotation: i32,
+    send: impl FnOnce(&Cmd) -> Result<(), String>,
+) -> Result<Option<BootAnim>, String> {
+    if anim.rotation == rotation {
+        send(&Cmd::UploadBoot { path: anim.path.clone() })?;
+        return Ok(None);
+    }
+    let mut source = PathBuf::from(&anim.source_gif);
+    if !source.exists() {
+        return Err(format!(
+            "this boot animation was built at {}° and its source GIF is gone; re-import it",
+            anim.rotation
+        ));
+    }
+    // Entries from older versions point at the user's own file: adopt a copy.
+    let kept = shared::boot_source(data, &anim.id);
+    if source != kept && std::fs::copy(&source, &kept).is_ok() {
+        source = kept;
+    }
+    let path = Path::new(&anim.path);
+    let new = path.with_extension("new.bootanim");
+    let result = (|| {
+        let (frame_count, fps, thumbnail) = import::build_boot_from_gif(&source, rotation, &new, &Control::default())?;
+        send(&Cmd::UploadBoot { path: new.display().to_string() })?;
+        std::fs::rename(&new, path).map_err(|e| format!("written, but the library could not be updated: {e}"))?;
+        let source_gif = source.display().to_string();
+        Ok(Some(BootAnim { rotation, frame_count, fps, thumbnail, source_gif, ..anim.clone() }))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    result
+}
+
+/// Write a standby image to the device, using a copy rotated for the screen.
+fn write_standby_task(data: &Path, img: &StandbyImage, rotation: i32) -> Result<(), String> {
+    let mut path = PathBuf::from(&img.path);
+    if rotation != 0 {
+        let rotated = shared::standby_dir(data).join(format!("{}-rot{rotation}.jpg", img.id));
+        import::import_standby(&path, &rotated, rotation, &Control::default())?;
+        path = rotated;
+    }
+    run_cmd(&Cmd::UploadStandby { path: path.display().to_string() })
+}
+
+/// Start the daemon and wait until it answers. Returns the child process if it
+/// was started directly rather than through systemd.
+fn start_daemon() -> (Result<(), String>, Option<Child>) {
+    // Prefer the systemd user service when it is installed.
+    let via_systemd = Command::new("systemctl")
+        .args(["--user", "start", "th-linux-lcd.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let mut child = None;
+    if !via_systemd {
+        // Own process group, so Ctrl-C in the GUI's terminal does not kill it.
+        match Command::new(shared::app_exe()).arg("--daemon").stdin(Stdio::null()).process_group(0).spawn() {
+            Ok(c) => child = Some(c),
+            Err(e) => return (Err(format!("could not start the daemon: {e}")), None),
+        }
+    }
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        if daemon_reachable() {
+            return (Ok(()), child);
+        }
+    }
+    (Err("the daemon did not start; run `th-linux-lcd --daemon` in a terminal to see why".into()), child)
 }
 
 // ── Single instance ───────────────────────────────────────────────────────────
@@ -596,12 +806,19 @@ impl App {
         let (boot_anims, e3) = shared::load_boot(&data);
         let warnings: Vec<String> = [e1, e2, e3].into_iter().flatten().collect();
 
+        let events = channel();
         let mut app = App {
+            starting_daemon: false,
+            cmd_queue: start_cmd_worker(events.0.clone(), cc.egui_ctx.clone()),
+            cmds_pending: 0,
+            events,
+            ctx: cc.egui_ctx.clone(),
             on_device: shared::load_on_device(&data),
             settings: shared::load_settings(&data),
             selected_video: videos.first().map(|v| v.id.clone()),
             selected_standby: standby.first().map(|i| i.id.clone()),
             selected_boot: boot_anims.first().map(|a| a.id.clone()),
+            updates: Updates::new(&data),
             data_dir: data,
             videos,
             standby,
@@ -630,46 +847,33 @@ impl App {
             }
         }
         app.ensure_daemon();
+        // The tray does this too, but it may not be running.
+        std::thread::spawn(|| {
+            let mut poller = update::Poller::new();
+            loop {
+                poller.tick();
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
         if !warnings.is_empty() {
             app.status_msg = format!("Warning: {}", warnings.join("; "));
         }
         app
     }
 
+    /// Start the daemon in the background if it is not running.
     fn ensure_daemon(&mut self) {
-        if daemon_reachable() {
+        if self.starting_daemon || daemon_reachable() {
             return;
         }
-        // Prefer the systemd user service when it is installed.
-        let via_systemd = Command::new("systemctl")
-            .args(["--user", "start", "th-linux-lcd.service"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !via_systemd {
-            // Own process group, so Ctrl-C in the GUI's terminal does not kill it.
-            match Command::new(shared::app_exe()).arg("--daemon").stdin(Stdio::null()).process_group(0).spawn() {
-                Ok(child) => self.daemon_child = Some(child),
-                Err(e) => {
-                    self.status_msg = format!("Failed to start daemon: {e}");
-                    return;
-                }
-            }
-        }
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(100));
-            if daemon_reachable() {
-                break;
-            }
-        }
-        self.status_msg = if daemon_reachable() {
-            "Daemon started".into()
-        } else {
-            "Daemon did not start; run `th-linux-lcd --daemon` in a terminal to see why".into()
-        };
-        self.last_status_poll = None;
+        self.starting_daemon = true;
+        self.status_msg = "Starting daemon...".into();
+        let (events, ctx) = (self.events.0.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let (result, child) = start_daemon();
+            let _ = events.send(Event::DaemonStarted(result, child));
+            ctx.request_repaint();
+        });
     }
 
     fn save_videos(&mut self) {
@@ -792,7 +996,7 @@ impl App {
         if let Ok(Resp::Status(s)) = daemon_cmd(&Cmd::Status) {
             // Drop a pending overlay edit once the daemon has it (or it went stale).
             if let Some((edit, at)) = self.overlay_edit {
-                if edit == s.overlay || at.elapsed() > Duration::from_secs(3) {
+                if edit == s.overlay || (self.cmds_pending == 0 && at.elapsed() > Duration::from_secs(3)) {
                     self.overlay_edit = None;
                 }
             }
@@ -812,21 +1016,43 @@ impl App {
         !self.busy() && self.daemon_connected && self.daemon_status.device_found
     }
 
-    /// Send a quick command synchronously; returns true on success.
-    fn send(&mut self, cmd: Cmd) -> bool {
-        let ok = match daemon_cmd(&cmd) {
-            Ok(Resp::Ok) | Ok(Resp::Status(_)) => true,
-            Ok(Resp::Err { msg }) => {
-                self.status_msg = format!("Error: {msg}");
-                false
+    /// Queue a quick command. `done_msg` is shown once it succeeds; a failure is
+    /// always shown.
+    fn send(&mut self, cmd: Cmd, done_msg: Option<&'static str>) {
+        if self.cmd_queue.send((cmd, done_msg)).is_ok() {
+            self.cmds_pending += 1;
+        } else {
+            self.status_msg = "Error: background task crashed".into();
+        }
+    }
+
+    fn poll_events(&mut self) {
+        while let Ok(event) = self.events.1.try_recv() {
+            self.last_status_poll = None;
+            match event {
+                Event::Sent(result, done_msg) => {
+                    self.cmds_pending = self.cmds_pending.saturating_sub(1);
+                    match (result, done_msg) {
+                        (Ok(()), Some(msg)) => self.status_msg = msg.into(),
+                        (Ok(()), None) => {}
+                        (Err(e), _) => {
+                            self.status_msg = format!("Error: {e}");
+                            self.overlay_edit = None; // show what the daemon really has
+                        }
+                    }
+                }
+                Event::DaemonStarted(result, child) => {
+                    self.starting_daemon = false;
+                    if child.is_some() {
+                        self.daemon_child = child;
+                    }
+                    self.status_msg = match result {
+                        Ok(()) => "Daemon started".into(),
+                        Err(e) => format!("Error: {e}"),
+                    };
+                }
             }
-            Err(e) => {
-                self.status_msg = format!("Daemon: {e}");
-                false
-            }
-        };
-        self.last_status_poll = None;
-        ok
+        }
     }
 
     fn spawn_bg(&mut self, label: impl Into<String>, work: impl FnOnce() -> BgDone + Send + 'static) {
@@ -837,7 +1063,17 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(work());
         });
-        self.bg_task = Some(BgTask { rx, label: label.into() });
+        self.bg_task = Some(BgTask { rx, label: label.into(), import: None });
+    }
+
+    /// Like `spawn_bg`, for an import that reports progress and can be cancelled.
+    fn spawn_import(&mut self, label: &str, work: impl FnOnce(&Control) -> BgDone + Send + 'static) {
+        let ctl = Arc::new(Control::default());
+        let worker = Arc::clone(&ctl);
+        self.spawn_bg(label, move || work(&worker));
+        if let Some(task) = &mut self.bg_task {
+            task.import = Some(ctl);
+        }
     }
 
     fn poll_bg(&mut self) {
@@ -908,7 +1144,8 @@ impl App {
             | BgDone::StandbyImported(Err(e))
             | BgDone::BootImported(Err(e))
             | BgDone::BackupImported(Err(e)) => {
-                self.status_msg = format!("Import failed: {e}");
+                self.status_msg =
+                    if e == import::CANCELLED { "Import cancelled".into() } else { format!("Import failed: {e}") };
             }
 
             BgDone::BackupExported(Ok(Some((path, done)))) => {
@@ -956,13 +1193,19 @@ impl App {
                 self.status_msg = format!("Error: {e}");
             }
         }
+        if let Some(prefs) = r.updates {
+            self.updates.prefs = prefs;
+            if let Err(e) = update::save_prefs(&self.data_dir, &prefs) {
+                self.status_msg = format!("Error: {e}");
+            }
+        }
         // The daemon owns the overlay settings and the autoplay entry; write
         // them directly only when it is not running.
         let daemon = daemon_reachable();
         if let Some(settings) = r.overlay {
             if daemon {
                 self.overlay_edit = Some((settings, Instant::now()));
-                self.send(Cmd::SetOverlay { settings });
+                self.send(Cmd::SetOverlay { settings }, None);
             } else if let Err(e) = shared::save_overlay_settings(&self.data_dir, &settings) {
                 self.status_msg = format!("Error: {e}");
             }
@@ -976,7 +1219,7 @@ impl App {
         };
         if let Some(v) = resume.and_then(|id| self.videos.iter().find(|v| v.id == id).cloned()) {
             if daemon {
-                self.send(self.play_cmd(&v));
+                self.send(self.play_cmd(&v), None);
             } else if let Err(e) = shared::save_autoplay(&self.data_dir, Some(&v.id)) {
                 self.status_msg = format!("Error: {e}");
             }
@@ -1004,13 +1247,17 @@ impl App {
         let data = self.data_dir.clone();
         match self.tab {
             Tab::Animation => {
-                self.spawn_bg("Importing GIF...", move || BgDone::VideoImported(import_video_task(&data)));
+                self.spawn_import("Importing GIF...", move |c| BgDone::VideoImported(import_video_task(&data, c)));
             }
             Tab::Standby => {
-                self.spawn_bg("Converting image...", move || BgDone::StandbyImported(import_standby_task(&data)));
+                self.spawn_import("Converting image...", move |c| {
+                    BgDone::StandbyImported(import_standby_task(&data, c))
+                });
             }
             Tab::Boot => {
-                self.spawn_bg("Building boot animation...", move || BgDone::BootImported(import_boot_task(&data)));
+                self.spawn_import("Building boot animation...", move |c| {
+                    BgDone::BootImported(import_boot_task(&data, c))
+                });
             }
         }
     }
@@ -1027,7 +1274,7 @@ impl App {
             format!("Screen rotation {}° (applies to animations, standby and boot)", self.settings.rotation);
         let playing = self.daemon_status.playing_id.clone().filter(|_| self.daemon_status.streaming);
         if let Some(v) = playing.and_then(|id| self.videos.iter().find(|v| v.id == id).cloned()) {
-            self.send(self.play_cmd(&v));
+            self.send(self.play_cmd(&v), None);
         }
     }
 
@@ -1044,9 +1291,7 @@ impl App {
     fn play_selected(&mut self) {
         let Some(id) = self.selected_video.clone() else { return };
         let Some(v) = self.videos.iter().find(|v| v.id == id).cloned() else { return };
-        if self.send(self.play_cmd(&v)) {
-            self.status_msg = "Streaming".into();
-        }
+        self.send(self.play_cmd(&v), Some("Streaming"));
     }
 
     /// Write to flash in the background. The image is first prepared at the
@@ -1066,48 +1311,25 @@ impl App {
         let label = format!("Writing {what} to device flash. Do not unplug or power off...");
         self.status_msg.clear();
         self.spawn_bg(label, move || {
-            let prepare = || -> Result<(Cmd, Option<BootAnim>), String> {
-                if let Some(img) = standby {
-                    let path = if rotation == 0 {
-                        PathBuf::from(&img.path)
-                    } else {
-                        let rotated = shared::standby_dir(&data).join(format!("{}-rot{rotation}.jpg", img.id));
-                        import::import_standby(Path::new(&img.path), &rotated, rotation)?;
-                        rotated
-                    };
-                    return Ok((Cmd::UploadStandby { path: path.display().to_string() }, None));
-                }
-                let anim = boot.ok_or("item not found")?;
-                let rebuilt = if anim.rotation != rotation {
-                    if !Path::new(&anim.source_gif).exists() {
-                        return Err(format!(
-                            "this boot animation was built at {}° and its source GIF is gone; re-import it",
-                            anim.rotation
-                        ));
-                    }
-                    let (frame_count, fps, thumbnail) =
-                        import::build_boot_from_gif(Path::new(&anim.source_gif), rotation, Path::new(&anim.path))?;
-                    Some(BootAnim { rotation, frame_count, fps, thumbnail, ..anim.clone() })
-                } else {
-                    None
-                };
-                Ok((Cmd::UploadBoot { path: anim.path.clone() }, rebuilt))
+            let result = match (standby, boot) {
+                (Some(img), _) => write_standby_task(&data, &img, rotation).map(|()| None),
+                (None, Some(anim)) => write_boot_task(&data, &anim, rotation, run_cmd),
+                (None, None) => Err("item not found".into()),
             };
-            let result = prepare().and_then(|(cmd, rebuilt)| match daemon_cmd(&cmd) {
-                Ok(Resp::Ok) => Ok(rebuilt),
-                Ok(Resp::Err { msg }) => Err(msg),
-                Ok(Resp::Status(_)) => Err("unexpected reply from daemon".into()),
-                Err(e) => Err(e),
-            });
             BgDone::Uploaded(result, done_msg, target)
         });
     }
 
     fn delete_item(&mut self, tab: Tab, id: &str) {
+        // An upload may be reading or replacing this item's files.
+        if tab != Tab::Animation && self.bg_task.is_some() {
+            self.status_msg = "Error: wait until the current task has finished, then delete it".into();
+            return;
+        }
         match tab {
             Tab::Animation => {
                 if self.daemon_status.playing_id.as_deref() == Some(id) {
-                    self.send(Cmd::Stop);
+                    self.send(Cmd::Stop, None);
                 }
                 if shared::is_valid_id(id) {
                     let _ = std::fs::remove_dir_all(frames_dir(&self.data_dir, id));
@@ -1140,8 +1362,7 @@ impl App {
                     let _ = std::fs::remove_file(&anim.path);
                 }
                 if shared::is_valid_id(id) {
-                    // Our own copy of the source GIF, if it came from a backup.
-                    let _ = std::fs::remove_file(backup::boot_source(&self.data_dir, id));
+                    let _ = std::fs::remove_file(shared::boot_source(&self.data_dir, id));
                 }
                 self.boot_anims.retain(|a| a.id != id);
                 self.save_boot();
@@ -1230,17 +1451,17 @@ impl App {
                         let right = Rounding { ne: 4.0, se: 4.0, ..Default::default() };
                         let left = Rounding { nw: 4.0, sw: 4.0, ..Default::default() };
                         if ui.add_enabled(enabled, seg("OFF", RED, right)).on_hover_text("Turn the LCD off").clicked() {
-                            self.send(Cmd::ScreenOff);
+                            self.send(Cmd::ScreenOff, None);
                         }
                         if ui.add_enabled(enabled, seg("ON", GREEN, left)).on_hover_text("Turn the LCD on").clicked() {
-                            self.send(Cmd::ScreenOn);
+                            self.send(Cmd::ScreenOn, None);
                         }
                         ui.add_space(6.0);
                         ui.label(mono("SCREEN", 9.5, TEXT_FAINT));
                         ui.add_space(14.0);
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        if !self.daemon_connected && ghost_button(ui, true, "START DAEMON") {
+                        if !self.daemon_connected && !self.starting_daemon && ghost_button(ui, true, "START DAEMON") {
                             self.ensure_daemon();
                         }
                         let (text, color) = self.device_state();
@@ -1263,6 +1484,14 @@ impl App {
                     if let Some(task) = &self.bg_task {
                         ui.add(egui::Spinner::new().size(11.0).color(AMBER));
                         ui.label(mono(&task.label, 10.0, AMBER));
+                        if let Some(ctl) = &task.import {
+                            if ctl.percent() > 0 {
+                                ui.label(mono(format!("{}%", ctl.percent()), 10.0, AMBER));
+                            }
+                            if ui.small_button("CANCEL").clicked() {
+                                ctl.cancel();
+                            }
+                        }
                     } else if self.daemon_status.flash_busy {
                         ui.add(egui::Spinner::new().size(11.0).color(AMBER));
                         ui.label(mono("Device is writing flash. Do not unplug or power off...", 10.0, AMBER));
@@ -1333,7 +1562,12 @@ impl App {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
-                        ui.label(mono(concat!("v", env!("CARGO_PKG_VERSION")), 9.0, TEXT_FAINT));
+                        let color = if self.updates.state.available().is_some() { AMBER } else { TEXT_DIM };
+                        let text = mono(format!("{} · updates", update::Version::current()), 9.0, color);
+                        let link = ui.add(egui::Label::new(text).selectable(false).sense(Sense::click()));
+                        if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.updates.dialog_open = true;
+                        }
                     });
                     ui.add_space(6.0);
                     let idle = self.bg_task.is_none();
@@ -1453,8 +1687,8 @@ impl App {
         match self.tab {
             Tab::Animation => {
                 if live {
-                    if danger_button(ui, "■  STOP") && self.send(Cmd::Stop) {
-                        self.status_msg = "Stopped".into();
+                    if danger_button(ui, "■  STOP") {
+                        self.send(Cmd::Stop, Some("Stopped"));
                     }
                 } else if primary_button(ui, self.bg_task.is_none() && self.daemon_connected, "▶  SEND TO LCD") {
                     self.play_selected();
@@ -1572,7 +1806,7 @@ impl App {
             self.preview_texture = None;
         }
         if commit {
-            self.send(Cmd::SetOverlay { settings: next });
+            self.send(Cmd::SetOverlay { settings: next }, None);
         }
     }
 
@@ -1644,6 +1878,157 @@ impl App {
         }
     }
 
+    /// One-line banner under the top bar while there is something to do about an update.
+    fn ui_update_banner(&mut self, ctx: &egui::Context) {
+        let state = &self.updates.state;
+        let installing = state.installing();
+        let restart = state.restart_needed();
+        let available = state.available().filter(|&v| Some(v) != self.updates.dismissed);
+        let failed = state.failed().map(|f| f.msg.clone());
+        if installing.is_none() && restart.is_none() && available.is_none() {
+            return;
+        }
+        egui::TopBottomPanel::top("update_banner")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_SEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(v) = installing {
+                        ui.add(egui::Spinner::new().size(11.0).color(AMBER));
+                        ui.label(mono(format!("Installing {v}. This takes a few minutes."), 10.5, AMBER));
+                        return;
+                    }
+                    if let Some(v) = available {
+                        let (text, color) = match &failed {
+                            Some(_) => (format!("{v} could not be installed"), RED),
+                            None => (format!("{v} is available"), GREEN),
+                        };
+                        let label = ui.label(mono(text, 10.5, color));
+                        if let Some(msg) = failed {
+                            label.on_hover_text(msg);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost_button(ui, true, "LATER") {
+                                self.updates.dismissed = Some(v);
+                            }
+                            if ghost_button(ui, true, "WHAT'S NEW") {
+                                update::open_url(&update::changes_url(v));
+                            }
+                            if ghost_button(ui, true, "UPDATE") {
+                                self.updates.dialog_open = true;
+                            }
+                        });
+                    } else if let Some(v) = restart {
+                        ui.label(mono(format!("{v} is installed"), 10.5, GREEN));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost_button(ui, self.bg_task.is_none(), "RESTART APP") {
+                                // Replaces this process; only returns on failure.
+                                let e = Command::new(shared::app_exe()).exec();
+                                self.status_msg = format!("Error: cannot restart: {e}");
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    fn ui_update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.updates.dialog_open {
+            return;
+        }
+        dim_backdrop(ctx, "updates_backdrop");
+        let current = update::Version::current();
+        let can_install = update::can_self_update();
+        let up = &mut self.updates;
+        let mut prefs = up.prefs;
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new("Updates")
+            .title_bar(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(card_frame().inner_margin(egui::Margin::same(20.0)))
+            .show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                ui.label(mono("Updates", 13.0, GREEN).strong());
+                ui.add_space(10.0);
+
+                let available = up.state.available();
+                let installing = up.state.installing();
+                let status = if let Some(v) = installing {
+                    format!("Installing {v}. This takes a few minutes; you can keep using the app.")
+                } else if let Some(v) = available {
+                    format!("{v} is available. You have {current}.")
+                } else if let Some(v) = up.state.restart_needed() {
+                    format!("{v} is installed. Restart the app to use it.")
+                } else {
+                    format!("You have {current}.")
+                };
+                ui.label(mono(status, 10.5, GREEN));
+                if let (Some(f), None) = (up.state.failed(), installing) {
+                    ui.label(mono(format!("Last attempt failed: {}", f.msg), 10.0, RED));
+                    ui.label(mono(format!("Log: {}", update::log_path().display()), 9.0, TEXT_DIM));
+                }
+                if available.is_some() && !can_install {
+                    ui.label(mono("This copy came from a package. Update it the way you installed it.", 10.0, AMBER));
+                }
+                if !up.message.is_empty() {
+                    let color = if up.message.starts_with("Error") { RED } else { TEXT_DIM };
+                    ui.label(mono(&up.message, 10.0, color));
+                }
+                ui.add_space(12.0);
+
+                let on_off = |on: bool| if on { "ON" } else { "OFF" };
+                ui.horizontal(|ui| {
+                    if toggle_chip(ui, true, on_off(prefs.check), prefs.check, 48.0).clicked() {
+                        prefs.check = !prefs.check;
+                    }
+                    ui.label(mono("Notify me about new versions", 10.5, TEXT_DIM));
+                });
+                ui.horizontal(|ui| {
+                    let usable = prefs.check && can_install;
+                    let on = usable && prefs.auto_install;
+                    if toggle_chip(ui, usable, on_off(on), on, 48.0).clicked() {
+                        prefs.auto_install = !prefs.auto_install;
+                    }
+                    ui.label(mono("Install new versions automatically", 10.5, TEXT_DIM));
+                });
+                ui.add_space(4.0);
+                ui.label(mono("Updates are built on this PC. Streaming pauses briefly at the end.", 9.5, TEXT_FAINT));
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    if available.is_some() && can_install {
+                        if primary_button(ui, installing.is_none(), "INSTALL NOW") {
+                            up.install();
+                        }
+                    } else {
+                        let idle = up.checking.is_none() && installing.is_none();
+                        if primary_button(ui, idle, if idle { "CHECK NOW" } else { "CHECKING..." }) {
+                            up.check_now();
+                        }
+                    }
+                    if ghost_button(ui, true, "CLOSE") {
+                        close = true;
+                    }
+                });
+            });
+        if prefs != up.prefs {
+            up.prefs = prefs;
+            if let Err(e) = update::save_prefs(&self.data_dir, &prefs) {
+                up.message = format!("Error: {e}");
+            }
+        }
+        if close {
+            up.dialog_open = false;
+            up.message.clear();
+        }
+    }
+
     fn ui_confirm(&mut self, ctx: &egui::Context) {
         let Some(confirm) = &self.confirm else { return };
         let (title, body, ok_label, ok_color) = match confirm {
@@ -1664,7 +2049,7 @@ impl App {
             Confirm::ImportBackup => (
                 "Import a backup?",
                 "This adds the backup's animations and images to your library. Nothing in your library is removed.\n\n\
-                 Your screen rotation and stats settings are replaced with the ones in the backup.\n\n\
+                 Your screen rotation, stats and update settings are replaced with the ones in the backup.\n\n\
                  Nothing is written to the cooler's flash memory."
                     .into(),
                 "CHOOSE FILE",
@@ -1672,15 +2057,7 @@ impl App {
             ),
         };
 
-        // Dim the app behind the dialog.
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("confirm_backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(
-            ctx,
-            |ui| {
-                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(160));
-                ui.allocate_rect(screen, Sense::click());
-            },
-        );
+        dim_backdrop(ctx, "confirm_backdrop");
 
         let mut decision = None;
         egui::Window::new(title)
@@ -1739,11 +2116,13 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
+        self.poll_events();
         self.poll_bg();
         self.poll_status();
+        self.updates.poll();
         ctx.request_repaint_after(if self.bg_task.is_some() { Duration::from_millis(100) } else { STATUS_POLL });
 
-        if self.confirm.is_none() {
+        if self.confirm.is_none() && !self.updates.dialog_open {
             let pressed = ctx.input(|i| {
                 [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3]
                     .iter()
@@ -1760,6 +2139,7 @@ impl eframe::App for App {
         }
 
         self.ui_top_bar(ctx);
+        self.ui_update_banner(ctx);
         self.ui_status_bar(ctx);
         self.ui_sidebar(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(18.0))).show(
@@ -1774,6 +2154,7 @@ impl eframe::App for App {
                 self.ui_gallery(ui, ctx);
             },
         );
+        self.ui_update_dialog(ctx);
         self.ui_confirm(ctx);
     }
 }
@@ -1797,5 +2178,64 @@ pub fn run() {
     if let Err(e) = eframe::run_native("TH Linux LCD", options, Box::new(|cc| Ok(Box::new(App::new(cc, instance))))) {
         eprintln!("th-linux-lcd: cannot start the GUI: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed write must not leave a file whose rotation differs from its entry.
+    #[test]
+    fn failed_boot_write_keeps_file_and_rotation_in_step() {
+        let data = std::env::temp_dir().join(format!("th-lcd-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(shared::boot_dir(&data)).unwrap();
+        let gif = data.join("original.gif");
+        let made = Command::new("python3")
+            .args(["-c", "import sys; from PIL import Image; i = Image.new('L', (64, 64)); i.paste(255, (0, 0, 32, 32)); i.save(sys.argv[1])"])
+            .arg(&gif)
+            .status();
+        assert!(made.unwrap().success());
+        let path = shared::boot_dir(&data).join("x.bootanim");
+        import::build_boot_from_gif(&gif, 0, &path, &Control::default()).unwrap();
+        let upright = std::fs::read(&path).unwrap();
+        let anim = BootAnim {
+            id: "x".into(),
+            name: "x".into(),
+            path: path.display().to_string(),
+            source_gif: gif.display().to_string(),
+            frame_count: 40,
+            fps: 12.5,
+            rotation: 0,
+            thumbnail: String::new(),
+        };
+        let sent = |cmd: &Cmd| match cmd {
+            Cmd::UploadBoot { path } => std::fs::read(path).unwrap(),
+            _ => panic!("wrong command"),
+        };
+
+        let failed = write_boot_task(&data, &anim, 90, |c| {
+            assert_ne!(sent(c), upright);
+            Err("unplugged".into())
+        });
+        assert_eq!(failed.unwrap_err(), "unplugged");
+        assert_eq!(std::fs::read(&path).unwrap(), upright, "library file untouched");
+
+        // The original GIF is gone, but the library kept its own copy.
+        let kept = shared::boot_source(&data, "x");
+        std::fs::remove_file(&gif).unwrap();
+        let anim = BootAnim { source_gif: kept.display().to_string(), ..anim };
+        let new = write_boot_task(&data, &anim, 90, |_| Ok(())).unwrap().unwrap();
+        assert_eq!(new.rotation, 90);
+        assert_ne!(std::fs::read(&path).unwrap(), upright);
+
+        // Same rotation: sent as it is.
+        let on_disk = std::fs::read(&path).unwrap();
+        let same = write_boot_task(&data, &new, 90, |c| {
+            assert_eq!(sent(c), on_disk);
+            Ok(())
+        });
+        assert!(same.unwrap().is_none());
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }

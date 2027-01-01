@@ -39,7 +39,7 @@ fn build_from_gif(gif: &Path) -> Result<Vec<u8>, String> {
     let dir = std::env::temp_dir().join(format!("th-lcd-test-boot-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
     let out = dir.join("test.bootanim");
-    let result = import::build_boot_from_gif(gif, 0, &out).and_then(|(n, fps, _)| {
+    let result = import::build_boot_from_gif(gif, 0, &out, &import::Control::default()).and_then(|(n, fps, _)| {
         println!("    frames={n}  fps={fps:.1}");
         std::fs::read(&out).map_err(|e| e.to_string())
     });
@@ -114,9 +114,12 @@ fn main() -> ExitCode {
     };
 
     println!("\n[4] Uploading");
-    if let Err(e) = usb::upload(&dev, usb::Slot::Boot, &container) {
-        eprintln!("\n✗ Upload failed (commit not sent): {e}");
-        return ExitCode::FAILURE;
+    let result = usb::upload(&dev, usb::Slot::Boot, &container);
+    if let Err(e) = &result {
+        eprintln!("\n✗ Upload failed: {e}");
+        if !e.flash_started {
+            return ExitCode::FAILURE; // the commit was never sent
+        }
     }
 
     let secs = shared::BOOT_FLASH_SETTLE.as_secs();
@@ -125,6 +128,10 @@ fn main() -> ExitCode {
         print!("\r    {left:>3}s ");
         let _ = std::io::stdout().flush();
         std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    if result.is_err() {
+        println!("\r\nThe boot slot may be incomplete. Upload again.");
+        return ExitCode::FAILURE;
     }
     println!("\r\n✓ Upload complete. Power-cycle the cooler to see the animation.");
     ExitCode::SUCCESS

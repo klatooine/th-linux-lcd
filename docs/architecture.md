@@ -2,13 +2,14 @@
 
 ## Overview
 
-`th-linux-lcd` is a single binary that runs in two modes:
+`th-linux-lcd` is a single binary that runs in these modes:
 
 | Mode | Command | Role |
 |------|---------|------|
 | GUI | `th-linux-lcd` | Renders the UI, sends commands over Unix socket |
 | Daemon | `th-linux-lcd --daemon` | Owns the USB device, streams frames, handles uploads |
 | Tray | `th-linux-lcd --tray` | StatusNotifierItem icon: shows status, opens the GUI, quick actions |
+| Updater | `th-linux-lcd --update` | Installs the newest version tagged on master, then exits |
 
 Each mode is single-instance per user, enforced with a lock file in `$XDG_RUNTIME_DIR` (`th-lcd.lock`, `th-lcd-gui.lock`, `th-lcd-tray.lock`). A second GUI launch connects to `th-lcd-gui.sock`, asks the running window to come forward, and exits. The tray polls the daemon's `Status` every 2 s and never touches USB itself.
 
@@ -86,7 +87,7 @@ Requests are capped at 64 KiB per connection and 16 concurrent connections. Comm
 
 ### Validation
 
-The daemon validates everything it receives before touching the device: ids must be UUIDs, fps is clamped to 1–30, `frame_count` to 1–60, frame files are size-limited, and upload files are size-checked before being read and then fully validated (`shared::validate_standby_jpeg`, `shared::validate_boot_container`). The socket lives in the per-user `$XDG_RUNTIME_DIR` (mode 0700) with mode 0600; there is no `/tmp` fallback.
+The daemon validates everything it receives before touching the device: ids must be UUIDs, fps is clamped to 1–30, `frame_count` to 1–600, frame files are size-limited, and upload files are size-checked before being read and then fully validated (`shared::validate_standby_jpeg`, `shared::validate_boot_container`). The socket lives in the per-user `$XDG_RUNTIME_DIR` (mode 0700) with mode 0600; there is no `/tmp` fallback.
 
 ---
 
@@ -94,7 +95,7 @@ The daemon validates everything it receives before touching the device: ids must
 
 The USB thread owns the device handle and runs an event loop:
 
-1. If no device: try `usb::open()` every 2 s (errors are logged only when they change). While idle, check every 5 s that the device is still on the bus. A libusb hotplug callback (on its own `hotplug` thread) wakes the loop immediately when the cooler is plugged in or unplugged, so both are noticed at once; polling remains the fallback. An active stream is kept across an unplug and resumes when the device returns.
+1. If no device: try `usb::open()` every 2 s (errors are logged only when they change). While idle, check every 5 s that the device is still on the bus, and reopen it if it misses 3 status polls in a row. A libusb hotplug callback (on its own `hotplug` thread) wakes the loop immediately when the cooler is plugged in or unplugged, so both are noticed at once; polling remains the fallback. An active stream is kept across an unplug and resumes when the device returns.
 2. Publish `DaemonStatus` when it changes.
 3. Block on the command channel until the next frame is due, the flash-settle period ends, or the next reconnect attempt — whichever is first.
 4. If streaming and a frame is due: `usb::send_frame()`; on error drop the handle and reconnect.
@@ -103,7 +104,7 @@ Every 2 s the thread samples host sensors and sends the `0x82` status poll to re
 
 When the stats overlay is on, each frame is sent with the stats drawn in. The overlay layer is rendered once per change of the displayed text; each frame is then decoded, blended and re-encoded the first time it is sent with that text, and cached until the text changes (about 6 % of one core at 12.5 fps).
 
-After a boot upload commits, the thread enters a 30 s settle period: no frames, no screen commands, no new uploads; the upload reply is sent when it ends.
+After a boot upload commits, the thread enters a 30 s settle period: no frames, no screen commands, no new uploads; the upload reply is sent when it ends. The period also applies if a step after the commit fails, and the error is reported at its end. If the cooler is unplugged meanwhile, the upload is reported as failed at once.
 
 On SIGINT/SIGTERM the thread finishes any upload and settle period, then exits; dropping the handle releases the interfaces and re-attaches the kernel driver. If the USB thread panics the process exits non-zero so systemd restarts it.
 
@@ -126,7 +127,7 @@ struct App {
 }
 ```
 
-Imports (file picker + Pillow), preparing uploads at the current screen rotation, and the uploads themselves run on a background thread and post a `BgDone` result back via a `channel`; the UI thread never blocks on them. Uploads to flash require confirmation in a dialog.
+Imports (file picker + Pillow), preparing uploads at the current screen rotation, and the uploads themselves run on a background thread and post a `BgDone` result back via a `channel`; the UI thread never blocks on them. Quick commands (play, stop, screen, overlay) run in order on a second thread for the same reason. Uploads to flash require confirmation in a dialog.
 
 ---
 
@@ -165,7 +166,7 @@ settings.json    global settings (screen rotation)
 standby/<id>-rot<deg>.jpg                 (standby image rotated for the screen, made on upload)
 standby/<id>.jpg                          (converted standby images)
 boot/<id>.bootanim                        (Update_Boot_GIF container)
-boot/<id>.gif                             (source GIF of a boot animation restored from a backup)
+boot/<id>.gif                             (copy of the source GIF, for rebuilding at another rotation)
 restore.tmp/                              (staging folder while a backup is imported)
 ```
 
@@ -173,6 +174,6 @@ Manifests store base64-encoded 96×96 JPEG thumbnails inline to avoid extra disk
 
 ### Backups
 
-A backup is an uncompressed tar (the media is already JPEG). `backup.json` comes first and holds a format version, the three item lists, the settings, the overlay settings and the autoplay id; the media files follow under the same relative names as above. `on_device.json` is left out, because a backup cannot know what is on the cooler when it is restored.
+A backup is an uncompressed tar (the media is already JPEG). `backup.json` comes first and holds a format version, the three item lists, the settings, the overlay settings, the update preferences and the autoplay id; the media files follow under the same relative names as above. `on_device.json` is left out, because a backup cannot know what is on the cooler when it is restored.
 
 On import, items are matched by id. Items the library already has are kept, unless their files are missing or damaged. Files are unpacked to `restore.tmp/`, checked with the same validators the daemon uses, and only then moved into place; absolute paths in the manifest are rewritten for the new library. Incomplete or damaged items are skipped and counted.

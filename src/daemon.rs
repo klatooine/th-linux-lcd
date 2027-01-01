@@ -31,6 +31,8 @@ const QUICK_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// written to flash long after the user asked for it.
 const UPLOAD_START_DEADLINE: Duration = Duration::from_secs(10);
 const QUEUE_DEPTH: usize = 32;
+/// An idle device that misses this many status polls in a row is treated as lost.
+const MAX_MISSED_POLLS: u32 = 3;
 /// How often sensors (coolant, CPU, GPU, RAM) are sampled.
 const METRICS_POLL: Duration = Duration::from_secs(2);
 
@@ -157,9 +159,12 @@ impl Stream {
     }
 }
 
+/// Quiet period after a boot commit: nothing is sent to the device until `until`.
 struct FlashSettle {
     until: Instant,
     reply: Option<Reply>,
+    /// Outcome to report when the period ends.
+    result: Result<(), String>,
 }
 
 /// Overlay rendered for the current text, plus each stream frame with the
@@ -197,6 +202,7 @@ struct UsbThread {
     metrics: Metrics,
     next_metrics: Instant,
     coolant_probed: bool,
+    missed_polls: u32,
     overlay: OverlaySettings,
     cache: OverlayCache,
 }
@@ -220,6 +226,7 @@ impl UsbThread {
             metrics: Metrics::default(),
             next_metrics: Instant::now(),
             coolant_probed: false,
+            missed_polls: 0,
             overlay: shared::load_overlay_settings(&shared::data_dir()),
             cache: OverlayCache { quality: overlay::initial_quality(), ..Default::default() },
         }
@@ -305,11 +312,20 @@ impl UsbThread {
                         self.coolant_probed = true;
                     }
                     m.coolant = temp;
+                    self.missed_polls = 0;
                 }
                 Err(e) => {
                     if probe {
                         eprintln!("[usb] coolant temperature unavailable: {e}");
                         self.coolant_probed = true;
+                    }
+                    // While streaming, failed frames detect a dead device instead.
+                    self.missed_polls += 1;
+                    if self.stream.is_none() && self.missed_polls >= MAX_MISSED_POLLS && self.device.is_some() {
+                        self.retry_delay = (self.retry_delay * 2).min(MAX_DEVICE_RETRY);
+                        eprintln!("[usb] device stopped answering; reopening in {:?}", self.retry_delay);
+                        self.last_open_attempt = Some(now);
+                        self.release_device();
                     }
                 }
             }
@@ -342,15 +358,19 @@ impl UsbThread {
 
     fn ensure_device(&mut self, now: Instant) {
         if let Some(dev) = &self.device {
-            let idle = self.stream.is_none() && self.settle.is_none();
-            if idle && now.duration_since(self.last_presence_check) >= PRESENCE_CHECK {
+            // Only looks at the bus, so it is safe while the device writes flash.
+            let quiet = self.stream.is_none() || self.settle.is_some();
+            if quiet && now.duration_since(self.last_presence_check) >= PRESENCE_CHECK {
                 self.last_presence_check = now;
                 if !usb::still_connected(dev) {
                     eprintln!("[usb] device disconnected");
-                    self.release_device();
+                    self.device_unplugged();
                 }
             }
             return;
+        }
+        if self.settle.is_some() {
+            return; // it may still be writing flash; don't talk to it
         }
         if self.last_open_attempt.is_some_and(|t| now.duration_since(t) < self.retry_delay) {
             return;
@@ -370,12 +390,17 @@ impl UsbThread {
                 eprintln!("[usb] device opened");
                 self.device = Some(dev);
                 self.coolant_probed = false;
+                self.missed_polls = 0;
                 self.last_open_error = None;
                 self.last_presence_check = now;
                 if let Some(s) = &mut self.stream {
                     s.next = now;
                 }
                 self.restore_autoplay();
+                if self.stream.is_none() {
+                    // With a stream, only a delivered frame proves the device is healthy.
+                    self.retry_delay = DEVICE_RETRY;
+                }
             }
             Err(e) => {
                 // Log only on change, not every retry.
@@ -411,14 +436,74 @@ impl UsbThread {
     fn finish_settle(&mut self, now: Instant) {
         if self.settle.as_ref().is_some_and(|s| now >= s.until) {
             let s = self.settle.take().unwrap();
-            eprintln!("[daemon] boot animation flash write complete");
+            match &s.result {
+                Ok(()) => eprintln!("[daemon] boot animation flash write complete"),
+                Err(e) => eprintln!("[daemon] boot animation flash write failed: {e}"),
+            }
             if let Some(reply) = s.reply {
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(s.result);
             }
             if let Some(st) = &mut self.stream {
                 st.next = now;
             }
         }
+    }
+
+    /// The device left the bus. If it was writing flash, that write failed: tell
+    /// the user now, and keep the quiet period in case the cooler still has power.
+    fn device_unplugged(&mut self) {
+        self.release_device();
+        if let Some(s) = &mut self.settle {
+            s.result = Err("The cooler was disconnected while saving the boot animation. \
+                            Reconnect it and write the animation again."
+                .into());
+            if let Some(reply) = s.reply.take() {
+                let _ = reply.send(s.result.clone());
+            }
+        }
+    }
+
+    /// Upload to a flash slot. Once a boot commit has been sent, the quiet period
+    /// starts even if a later step failed, and the reply waits for its end.
+    fn upload(&mut self, slot: usb::Slot, data: &[u8], reply: &mut Option<Reply>) -> Result<(), String> {
+        let Some(dev) = &self.device else { return Err("Device not found".into()) };
+        eprintln!("[daemon] upload {slot:?}: {} bytes", data.len());
+        let result = usb::upload(dev, slot, data);
+        self.after_upload(slot, result, reply)
+    }
+
+    fn after_upload(
+        &mut self,
+        slot: usb::Slot,
+        result: usb::Result<()>,
+        reply: &mut Option<Reply>,
+    ) -> Result<(), String> {
+        let flash_started = match &result {
+            Ok(()) => slot == usb::Slot::Boot,
+            Err(e) => e.flash_started,
+        };
+        if let Err(e) = &result {
+            eprintln!("[daemon] upload failed: {e}");
+            if e.device_gone {
+                self.release_device();
+            }
+        }
+        let result = result.map_err(|e| {
+            if e.flash_started {
+                format!("The cooler stopped responding while saving the boot animation ({e}). Write it again.")
+            } else {
+                e.msg
+            }
+        });
+        if flash_started {
+            eprintln!("[daemon] boot commit sent; waiting for the flash write");
+            self.settle = Some(FlashSettle {
+                until: Instant::now() + shared::BOOT_FLASH_SETTLE,
+                reply: reply.take(),
+                result: result.clone(),
+            });
+        }
+        result
     }
 
     fn with_device<T>(&mut self, f: impl FnOnce(&usb::Handle) -> usb::Result<T>) -> Result<T, String> {
@@ -472,23 +557,7 @@ impl UsbThread {
                 } else if self.settle.is_some() {
                     Err("The device is still writing the previous upload to flash; try again shortly".into())
                 } else {
-                    eprintln!("[daemon] upload {slot:?}: {} bytes", data.len());
-                    match self.with_device(|d| usb::upload(d, slot, &data)) {
-                        Ok(()) if slot == usb::Slot::Boot => {
-                            eprintln!("[daemon] boot data committed; waiting for flash write");
-                            self.settle = Some(FlashSettle {
-                                until: Instant::now() + shared::BOOT_FLASH_SETTLE,
-                                reply: reply.take(),
-                            });
-                            Ok(())
-                        }
-                        r => {
-                            if let Err(e) = &r {
-                                eprintln!("[daemon] upload failed: {e}");
-                            }
-                            r
-                        }
-                    }
+                    self.upload(slot, &data, &mut reply)
                 }
             }
             UsbCmd::Hotplug(true) => {
@@ -502,7 +571,7 @@ impl UsbThread {
             UsbCmd::Hotplug(false) => {
                 if self.device.as_ref().is_some_and(|d| !usb::still_connected(d)) {
                     eprintln!("[usb] device unplugged");
-                    self.release_device();
+                    self.device_unplugged();
                 }
                 Ok(())
             }
@@ -767,4 +836,63 @@ pub fn run() -> i32 {
     let _ = fs::remove_file(&sock_path);
     drop(lock);
     code
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usb_thread() -> UsbThread {
+        UsbThread::new(mpsc::sync_channel(1).1, Arc::default())
+    }
+
+    fn error(device_gone: bool, flash_started: bool) -> usb::Error {
+        usb::Error { msg: "x".into(), device_gone, flash_started }
+    }
+
+    #[test]
+    fn error_after_boot_commit_still_waits_for_flash() {
+        let mut t = usb_thread();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut reply = Some(tx);
+        assert!(t.after_upload(usb::Slot::Boot, Err(error(true, true)), &mut reply).is_err());
+        assert!(reply.is_none() && rx.try_recv().is_err(), "the reply waits for the quiet period");
+        let until = t.settle.as_ref().unwrap().until;
+        t.ensure_device(Instant::now());
+        assert!(t.last_open_attempt.is_none(), "the device is left alone");
+        t.finish_settle(until);
+        assert!(t.settle.is_none() && rx.try_recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn error_before_commit_does_not_wait() {
+        let mut t = usb_thread();
+        let mut reply = Some(mpsc::sync_channel(1).0);
+        assert!(t.after_upload(usb::Slot::Boot, Err(error(false, false)), &mut reply).is_err());
+        assert!(t.settle.is_none() && reply.is_some());
+        assert!(t.after_upload(usb::Slot::Standby, Ok(()), &mut reply).is_ok());
+        assert!(t.settle.is_none());
+    }
+
+    #[test]
+    fn unplugging_during_flash_write_is_a_failure() {
+        let mut t = usb_thread();
+        let (tx, rx) = mpsc::sync_channel(1);
+        t.after_upload(usb::Slot::Boot, Ok(()), &mut Some(tx)).unwrap();
+        t.device_unplugged();
+        assert!(rx.try_recv().unwrap().unwrap_err().contains("disconnected"));
+        assert!(t.settle.is_some(), "the quiet period continues");
+    }
+
+    #[test]
+    fn completed_flash_write_reports_success() {
+        let mut t = usb_thread();
+        let (tx, rx) = mpsc::sync_channel(1);
+        t.after_upload(usb::Slot::Boot, Ok(()), &mut Some(tx)).unwrap();
+        let until = t.settle.as_ref().unwrap().until;
+        t.finish_settle(until);
+        assert_eq!(rx.try_recv().unwrap(), Ok(()));
+    }
 }

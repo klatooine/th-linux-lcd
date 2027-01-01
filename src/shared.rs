@@ -11,7 +11,11 @@ use std::time::Duration;
 pub const LCD_SIZE: u32 = 480;
 
 /// Most frames an imported animation keeps / the daemon will stream.
-pub const MAX_STREAM_FRAMES: usize = 60;
+/// 30 s at the fastest import rate; longer GIFs keep their speed with fewer
+/// frames per second.
+pub const MAX_STREAM_FRAMES: usize = 600;
+/// Shortest time an imported streaming frame is shown (20 fps).
+pub const STREAM_MIN_FRAME_MS: u32 = 50;
 /// Target size per streamed JPEG frame.
 pub const STREAM_FRAME_BUDGET: usize = 20 * 1024;
 pub const MIN_STREAM_FPS: f32 = 1.0;
@@ -142,6 +146,12 @@ pub fn standby_dir(data: &Path) -> PathBuf {
 
 pub fn boot_dir(data: &Path) -> PathBuf {
     data.join("boot")
+}
+
+/// The library's own copy of a boot animation's GIF, needed to rebuild it when
+/// the screen rotation changes.
+pub fn boot_source(data: &Path, id: &str) -> PathBuf {
+    boot_dir(data).join(format!("{id}.gif"))
 }
 
 // ── IPC protocol ─────────────────────────────────────────────────────────────
