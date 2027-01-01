@@ -210,7 +210,11 @@ impl App {
             p.circle_stroke(center, r - 7.0, Stroke::new(2.0, edge));
         }
         if !self.ready() || self.daemon_status.screen_off {
-            let text = if self.ready() { "Screen off" } else { "No cooler" };
+            let text = match (self.daemon_connected, self.ready()) {
+                (false, _) => "Not running",
+                (_, false) => "No cooler",
+                _ => "Screen off",
+            };
             p.text(center, Align2::CENTER_CENTER, text, semibold(15.0), TEXT);
         } else if item.is_none() {
             p.text(center, Align2::CENTER_CENTER, "Nothing picked", semibold(15.0), MUTED);
@@ -567,6 +571,9 @@ impl App {
                 let pos = resp.rect.center_bottom() - Vec2::new(0.0, 8.0);
                 p.text(pos, Align2::CENTER_BOTTOM, &label, semibold(14.0), TEXT);
                 if resp.clicked() && self.settings.rotation != r {
+                    if self.on_device != OnDevice::default() {
+                        self.say("To turn the idle picture and startup animation too, save them to the cooler again.");
+                    }
                     self.set_rotation(r);
                 }
             }

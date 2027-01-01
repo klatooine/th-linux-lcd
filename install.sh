@@ -16,7 +16,7 @@ warn()    { echo -e "${YELLOW}[!]${NC} $*"; }
 error()   { echo -e "${RED}[✗]${NC} $*" >&2; exit 1; }
 ok()      { echo -e "${GREEN}[✓]${NC} $*"; }
 
-MIN_RUST="1.89.0"
+MIN_RUST="1.95.0"
 BIN_DIR="$HOME/.local/bin"
 SVC_DIR="$HOME/.config/systemd/user"
 APPS_DIR="$HOME/.local/share/applications"

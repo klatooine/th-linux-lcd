@@ -69,6 +69,7 @@ enum Panel {
 }
 
 /// Result of work done off the UI thread. `Ok(None)` means the user cancelled.
+#[allow(clippy::large_enum_variant)] // one at a time, moved once
 enum BgDone {
     Peeked(Result<Option<(PathBuf, RgbImage)>, String>),
     Added(Result<Parts, String>),
@@ -862,9 +863,6 @@ impl App {
             self.error(format!("The rotation could not be saved: {e}"));
             return;
         }
-        if self.on_device != OnDevice::default() {
-            self.say("To turn the idle picture and startup animation too, save them to the cooler again.");
-        }
         self.replay();
     }
 
@@ -1150,7 +1148,8 @@ impl App {
             .flatten()
             .cloned()
             .collect();
-        let (settings, overlay, autoplay) = (r.settings.take(), r.overlay.take(), r.autoplay.take());
+        let (settings, overlay, updates) = (r.settings.take(), r.overlay.take(), r.updates.take());
+        let autoplay = r.autoplay.take();
         let damaged = r.damaged;
         let added = self.lib.merge(r);
         self.toast = None;
@@ -1187,6 +1186,12 @@ impl App {
                     self.edit_overlay(settings, true);
                 } else if let Err(e) = shared::save_overlay_settings(&self.data_dir, &settings) {
                     self.error(format!("The stats settings could not be saved: {e}"));
+                }
+            }
+            if let Some(prefs) = updates {
+                self.updates.prefs = prefs;
+                if let Err(e) = update::save_prefs(&self.data_dir, &prefs) {
+                    self.error(format!("The update settings could not be saved: {e}"));
                 }
             }
         }

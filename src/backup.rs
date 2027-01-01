@@ -20,6 +20,7 @@ use crate::shared::{
     self, frame_file, frames_dir, BootAnim, OverlaySettings, Settings, StandbyImage, Video, MAX_BOOT_BYTES,
     MAX_STANDBY_BYTES, MAX_STREAM_FRAMES,
 };
+use crate::update::{self, Prefs};
 use crate::usb::MAX_FRAME_BYTES;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -54,6 +55,8 @@ struct Manifest {
     #[serde(default)]
     overlay: serde_json::Value,
     #[serde(default)]
+    updates: serde_json::Value,
+    #[serde(default)]
     autoplay: Option<String>,
 }
 
@@ -79,6 +82,7 @@ pub struct Restored {
     pub boot: Vec<BootAnim>,
     pub settings: Option<Settings>,
     pub overlay: Option<OverlaySettings>,
+    pub updates: Option<Prefs>,
     /// Animation that was playing when the backup was made.
     pub autoplay: Option<String>,
     /// Items the library already had; those are left alone.
@@ -174,6 +178,7 @@ pub fn export(data: &Path, dest: &Path) -> Result<Exported, String> {
         format: FORMAT,
         settings: json(serde_json::to_value(shared::load_settings(data)))?,
         overlay: json(serde_json::to_value(shared::load_overlay_settings(data)))?,
+        updates: json(serde_json::to_value(update::load_prefs(data)))?,
         autoplay: shared::load_autoplay(data),
         items: lib.items,
         videos: lib.videos,
@@ -435,6 +440,8 @@ pub fn import(data: &Path, src: &Path) -> Result<Restored, String> {
         .ok()
         .map(|s| Settings { rotation: shared::normalize_rotation(s.rotation) });
     out.overlay = serde_json::from_value::<OverlaySettings>(m.overlay).ok().map(OverlaySettings::sanitized);
+    // A missing value is null, which is no Prefs: the current ones stay.
+    out.updates = serde_json::from_value(m.updates).ok();
     out.autoplay = m.autoplay.filter(|id| have.contains(id) || out.videos.iter().any(|v| &v.id == id));
     Ok(out)
 }
@@ -521,6 +528,7 @@ mod tests {
         shared::save_boot(d, std::slice::from_ref(&b)).unwrap();
         shared::save_settings(d, &Settings { rotation: 270 }).unwrap();
         shared::save_autoplay(d, Some(&v.id)).unwrap();
+        update::save_prefs(d, &Prefs { check: false, auto_install: true }).unwrap();
         let overlay = OverlaySettings { enabled: true, style: OverlayStyle::Saiyan, ..Default::default() };
         shared::save_overlay_settings(d, &overlay).unwrap();
         (lib, v, s, b)
@@ -539,6 +547,7 @@ mod tests {
         assert_eq!((r.added(), r.existing, r.damaged), (3, 0, 0));
         assert_eq!(r.settings, Some(Settings { rotation: 270 }));
         assert_eq!(r.overlay.unwrap().style, OverlayStyle::Saiyan);
+        assert_eq!(r.updates, Some(Prefs { check: false, auto_install: true }));
         assert_eq!(r.autoplay.as_ref(), Some(&v.id));
         assert!(!r.videos[0].thumbnail.is_empty());
         for i in 1..=2 {
@@ -620,7 +629,7 @@ mod tests {
         let new = Lib::new();
         let mut library = Library::default();
         assert_eq!(library.merge(import(&new.0, &file).unwrap()), 1);
-        assert_eq!(library.items, [item.clone()]);
+        assert_eq!(library.items, std::slice::from_ref(&item));
         assert_eq!(fs::read(source_file(&new.0, &item.id)).unwrap(), b"GIF89a original");
         library.save(&new.0).unwrap();
         // Again: nothing new, nothing twice.
@@ -653,7 +662,7 @@ mod tests {
         let root = Path::new("/r");
         let t = |n: &str| entry_target(n, root, &wanted, &items).map(|(p, _)| p);
         assert_eq!(t(&format!("frames/{id}/f00001.jpg")), Some(root.join(format!("frames/{id}/f00001.jpg"))));
-        assert_eq!(t(&format!("frames/{id}/f00601.jpg")), None);
+        assert_eq!(t(&format!("frames/{id}/f{:05}.jpg", MAX_STREAM_FRAMES + 1)), None);
         assert_eq!(t(&format!("frames/{id}/../../x.jpg")), None);
         assert_eq!(t("../standby/x.jpg"), None);
         assert_eq!(t("standby/..jpg"), None);
