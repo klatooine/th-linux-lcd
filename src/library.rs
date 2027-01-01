@@ -374,7 +374,8 @@ impl Parts {
         // A file of its own, so the old entry still matches its file if anything fails.
         let id = self.boot.as_ref().map_or_else(new_id, |b| b.id.clone());
         let path = dir.join(format!("{id}-rot{rotation}.bootanim"));
-        let (frame_count, fps, thumbnail) = import::build_boot_from_gif(&src, rotation, &path, self.item.fit, &Control::default())?;
+        let (frame_count, fps, thumbnail) =
+            import::build_boot_from_gif(&src, rotation, &path, self.item.fit, &Control::default())?;
         Ok(BootAnim {
             name: self.item.name.clone(),
             path: path.display().to_string(),
@@ -406,21 +407,30 @@ fn build_video(data: &Path, id: String, src: &Path, name: &str, fit: Fit, ctl: &
     })
 }
 
-/// Copy `src` into the library and make its live rendition.
-pub fn add(data: &Path, src: &Path, name: &str, fit: Fit, ctl: &Control) -> Result<Parts, String> {
+/// Refuse a file that is too large for the library.
+pub fn check_size(src: &Path) -> Result<(), String> {
     let size = fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.len();
     if size > MAX_SOURCE_BYTES {
         return Err(format!("the file is larger than {} MB", MAX_SOURCE_BYTES / 1024 / 1024));
     }
+    Ok(())
+}
+
+/// Copy `src` into the library and make its live rendition.
+pub fn add(data: &Path, src: &Path, name: &str, fit: Fit, ctl: &Control) -> Result<Parts, String> {
+    check_size(src)?;
     add_source(data, new_id(), name, fit, ctl, |kept| fs::copy(src, kept).map(drop))
 }
 
-/// Add the built-in animations that are not in `have`. Converting them takes a few seconds: run it off the UI thread, then save the library
-/// and call [`defaults_done`].
+/// Make the built-in animations that are not in `have`. This takes a few
+/// seconds: run it off the UI thread, then save the library and call
+/// [`defaults_done`].
 pub fn add_defaults(data: &Path, have: &[String]) -> Result<Vec<Parts>, String> {
     let missing = DEFAULTS.iter().filter(|(id, ..)| !have.iter().any(|h| h == id));
     missing
-        .map(|&(id, name, gif)| add_source(data, id.into(), name, Fit::Stretch, &Control::default(), |kept| fs::write(kept, gif)))
+        .map(|&(id, name, gif)| {
+            add_source(data, id.into(), name, Fit::Stretch, &Control::default(), |kept| fs::write(kept, gif))
+        })
         .collect()
 }
 
@@ -451,4 +461,164 @@ fn add_source(
     })?;
     let item = Item { id, name: name.into(), fit, video: Some(video.id.clone()), standby: None, boot: None };
     Ok(Parts { item, video: Some(video), standby: None, boot: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("th-lcd-lib-{}", Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn video(source: &str) -> Video {
+        Video {
+            id: new_id(),
+            name: "v".into(),
+            source_path: source.into(),
+            frame_count: 1,
+            fps: 10.0,
+            rotation: 0,
+            thumbnail: String::new(),
+        }
+    }
+
+    fn boot(source: &str) -> BootAnim {
+        BootAnim {
+            id: new_id(),
+            name: "b".into(),
+            path: String::new(),
+            source_gif: source.into(),
+            frame_count: 40,
+            fps: 10.0,
+            rotation: 0,
+            thumbnail: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_old_library_is_converted_once() {
+        let d = Dir::new();
+        let (a, b) = (video("/a.gif"), video("/b.gif"));
+        let (same, other) = (boot("/a.gif"), boot("/c.gif"));
+        let idle = StandbyImage { id: new_id(), name: "s".into(), path: String::new(), thumbnail: String::new() };
+        shared::save_videos(&d.0, &[a.clone(), b.clone()]).unwrap();
+        shared::save_standby(&d.0, std::slice::from_ref(&idle)).unwrap();
+        shared::save_boot(&d.0, &[same.clone(), other.clone()]).unwrap();
+
+        let (lib, warnings) = Library::load(&d.0);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // The GIF used in two places is one item.
+        assert_eq!(lib.items.len(), 4);
+        assert_eq!(lib.by_rendition(&same.id), lib.by_rendition(&a.id));
+        assert!(lib.items.iter().all(|it| it.fit == Fit::Stretch));
+        lib.save(&d.0).unwrap();
+        assert_eq!(Library::load(&d.0).0.items, lib.items);
+        // The lists an older version reads are still complete.
+        assert_eq!(shared::load_videos(&d.0).0.len(), 2);
+        assert_eq!(shared::load_boot(&d.0).0.len(), 2);
+    }
+
+    #[test]
+    fn items_follow_their_renditions() {
+        let (v, b) = (video("/a.gif"), boot("/a.gif"));
+        let mut lib = Library { videos: vec![v.clone()], boot: vec![b.clone()], ..Default::default() };
+        lib.reconcile();
+        lib.boot.clear();
+        lib.reconcile();
+        assert_eq!((lib.items.len(), lib.items[0].boot.as_ref()), (1, None));
+        lib.videos.clear();
+        lib.reconcile();
+        assert!(lib.items.is_empty());
+    }
+
+    #[test]
+    fn a_removal_can_be_undone() {
+        let (a, b) = (video("/a.gif"), video("/b.gif"));
+        let mut lib = Library { videos: vec![a.clone(), b], ..Default::default() };
+        lib.reconcile();
+        let before = lib.items.clone();
+        let (index, parts) = lib.remove(&a.id).unwrap();
+        assert_eq!((lib.items.len(), lib.videos.len()), (1, 1));
+        lib.insert(index, parts);
+        assert_eq!((lib.items, lib.videos.len()), (before, 2));
+    }
+
+    /// Runs the real importer, so it needs python3 with Pillow.
+    #[test]
+    fn renditions_are_made_on_demand() {
+        let d = Dir::new();
+        let src = d.0.join("wide.png");
+        // Left half red, right half blue.
+        image::RgbImage::from_fn(200, 100, |x, _| image::Rgb(if x < 100 { [255, 0, 0] } else { [0, 0, 255] }))
+            .save(&src)
+            .unwrap();
+        let fit = Fit::Fill { x: 1.0, y: 0.5 };
+        let mut lib = Library::default();
+        lib.insert(0, add(&d.0, &src, "wide", fit, &Control::default()).unwrap());
+        fs::remove_file(&src).unwrap(); // the library has its own copy
+        let id = lib.items[0].id.clone();
+        let is_blue = |path: &Path| {
+            let img = image::open(path).unwrap().to_rgb8();
+            [5, 240, 475].iter().all(|&x| matches!(img.get_pixel(x, 240).0, [r, _, b] if r < 40 && b > 200))
+        };
+        assert!(is_blue(&frame_file(&frames_dir(&d.0, &lib.videos[0].id), 1)));
+
+        let (idle, sent) = lib.parts(&id).unwrap().make_standby(&d.0, 90).unwrap();
+        assert!(is_blue(Path::new(&idle.path)) && is_blue(&sent) && sent != Path::new(&idle.path));
+        lib.attach(&id, Rendition::Standby(idle));
+
+        let first = lib.parts(&id).unwrap().make_boot(&d.0, 0).unwrap();
+        lib.attach(&id, Rendition::Boot(first.clone()));
+        // Another rotation: same entry, new file, and the old file goes.
+        let second = lib.parts(&id).unwrap().make_boot(&d.0, 90).unwrap();
+        assert!(Path::new(&first.path).is_file(), "kept until the new one is in the library");
+        lib.attach(&id, Rendition::Boot(second.clone()));
+        assert_eq!((second.id.as_str(), lib.boot.len(), lib.items.len()), (first.id.as_str(), 1, 1));
+        assert!(!Path::new(&first.path).exists() && Path::new(&second.path).is_file());
+
+        let (_, parts) = lib.remove(&id).unwrap();
+        parts.delete_files(&d.0);
+        for dir in ["frames", "standby", "boot", "sources"] {
+            assert_eq!(fs::read_dir(d.0.join(dir)).unwrap().count(), 0, "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_lost_source_is_rebuilt_from_the_frames() {
+        let d = Dir::new();
+        let src = d.0.join("a.png");
+        image::RgbImage::from_pixel(50, 50, image::Rgb([0, 200, 0])).save(&src).unwrap();
+        let parts = add(&d.0, &src, "a", Fit::Whole, &Control::default()).unwrap();
+        fs::remove_file(&src).unwrap();
+        fs::remove_file(source_file(&d.0, &parts.item.id)).unwrap();
+        assert!(parts.make_standby(&d.0, 0).is_ok());
+    }
+
+    #[test]
+    fn built_in_animations_are_valid() {
+        let d = Dir::new();
+        let have: Vec<String> = DEFAULTS[1..].iter().map(|(id, ..)| id.to_string()).collect();
+        let made = add_defaults(&d.0, &have).unwrap();
+        assert_eq!((made.len(), made[0].item.name.as_str()), (1, "Evening sea"));
+        assert!(made[0].video.as_ref().unwrap().frame_count > 10);
+        for (id, name, gif) in DEFAULTS {
+            assert!(shared::is_valid_id(id) && gif.starts_with(b"GIF89a"), "{name}");
+        }
+        assert!(!has_defaults(&d.0));
+        defaults_done(&d.0).unwrap();
+        assert!(has_defaults(&d.0));
+    }
 }

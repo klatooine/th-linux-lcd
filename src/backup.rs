@@ -134,7 +134,8 @@ fn source_ok(path: &Path) -> bool {
 }
 
 fn stored_ok(data: &Path, id: &str) -> bool {
-    shared::is_valid_id(id) && fs::metadata(source_file(data, id)).is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES)
+    shared::is_valid_id(id)
+        && fs::metadata(source_file(data, id)).is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES)
 }
 
 // ── Export ───────────────────────────────────────────────────────────────────
@@ -234,7 +235,12 @@ impl Drop for Staging {
 
 /// Map an archive entry to its place under `root` and its size limit, if it is
 /// a file of an item in `wanted`.
-fn entry_target(name: &str, root: &Path, wanted: &HashSet<String>, items: &HashSet<String>) -> Option<(PathBuf, usize)> {
+fn entry_target(
+    name: &str,
+    root: &Path,
+    wanted: &HashSet<String>,
+    items: &HashSet<String>,
+) -> Option<(PathBuf, usize)> {
     let parts: Vec<&str> = name.split('/').collect();
     let known = |id: &str| wanted.contains(id);
     match parts[..] {
@@ -594,6 +600,35 @@ mod tests {
     }
 
     #[test]
+    fn items_and_their_sources_are_restored() {
+        let (lib, v, s, b) = sample();
+        let item = Item {
+            id: Uuid::new_v4().to_string(),
+            name: "one".into(),
+            fit: crate::import::Fit::Fill { x: 0.25, y: 0.5 },
+            video: Some(v.id.clone()),
+            standby: Some(s.id.clone()),
+            boot: Some(b.id.clone()),
+        };
+        shared::save_items(&lib.0, std::slice::from_ref(&item)).unwrap();
+        fs::create_dir(lib.0.join("sources")).unwrap();
+        fs::write(source_file(&lib.0, &item.id), b"GIF89a original").unwrap();
+        let file = lib.0.join("b.tar");
+        assert_eq!(export(&lib.0, &file).unwrap().items, 1);
+        assert_eq!(peek(&file).unwrap(), 1);
+
+        let new = Lib::new();
+        let mut library = Library::default();
+        assert_eq!(library.merge(import(&new.0, &file).unwrap()), 1);
+        assert_eq!(library.items, [item.clone()]);
+        assert_eq!(fs::read(source_file(&new.0, &item.id)).unwrap(), b"GIF89a original");
+        library.save(&new.0).unwrap();
+        // Again: nothing new, nothing twice.
+        assert_eq!(library.merge(import(&new.0, &file).unwrap()), 0);
+        assert_eq!((library.items.len(), library.videos.len()), (1, 1));
+    }
+
+    #[test]
     fn rejects_other_files_and_newer_formats() {
         let lib = Lib::new();
         let file = lib.0.join("b.tar");
@@ -614,14 +649,19 @@ mod tests {
     fn entry_names_cannot_escape() {
         let id = Uuid::new_v4().to_string();
         let wanted = HashSet::from([id.clone()]);
+        let items = HashSet::from([Uuid::new_v4().to_string()]);
         let root = Path::new("/r");
-        let t = |n: &str| entry_target(n, root, &wanted).map(|(p, _)| p);
+        let t = |n: &str| entry_target(n, root, &wanted, &items).map(|(p, _)| p);
         assert_eq!(t(&format!("frames/{id}/f00001.jpg")), Some(root.join(format!("frames/{id}/f00001.jpg"))));
-        assert_eq!(t(&format!("frames/{id}/f00061.jpg")), None);
+        assert_eq!(t(&format!("frames/{id}/f00601.jpg")), None);
         assert_eq!(t(&format!("frames/{id}/../../x.jpg")), None);
         assert_eq!(t("../standby/x.jpg"), None);
         assert_eq!(t("standby/..jpg"), None);
         assert_eq!(t("/etc/passwd"), None);
         assert_eq!(t(&format!("boot/{}.gif", Uuid::new_v4())), None, "not in the manifest");
+        let item = items.iter().next().unwrap();
+        assert_eq!(t(&format!("source/{item}")), Some(source_file(root, item)));
+        assert_eq!(t(&format!("source/{id}")), None, "not an item");
+        assert_eq!(t("source/../library.json"), None);
     }
 }

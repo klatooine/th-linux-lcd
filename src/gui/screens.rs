@@ -3,8 +3,8 @@
 use super::theme::*;
 use super::*;
 use eframe::egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Frame, Id, Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, Role,
+    Align, Align2, Color32, CursorIcon, FontId, Frame, Id, Layout, Margin, Order, Pos2, Rect, RichText, Role,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use th_linux_lcd::shared::{Stat, OVERLAY_SIZE_RANGE, OVERLAY_VERTICAL_RANGE};
 
@@ -40,9 +40,7 @@ impl App {
                     .show(ui, |ui| self.side(ui));
             }
             Page::Settings => {
-                egui::CentralPanel::default()
-                    .frame(Frame::new().fill(BG))
-                    .show(ui, |ui| self.settings_page(ui));
+                egui::CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| self.settings_page(ui));
             }
         }
         self.add_dialog(&ctx);
@@ -164,7 +162,12 @@ impl App {
             ui.label(heading("The background service isn't running", 20.0));
             ui.label(body("It sends pictures to the cooler, also while this window is closed.", MUTED));
             ui.add_space(4.0);
-            if button(ui, Kind::Primary, !self.starting_daemon, if self.starting_daemon { "Starting…" } else { "Start it" }) {
+            if button(
+                ui,
+                Kind::Primary,
+                !self.starting_daemon,
+                if self.starting_daemon { "Starting…" } else { "Start it" },
+            ) {
                 self.ensure_daemon();
             }
         } else if !self.daemon_status.device_found {
@@ -218,7 +221,8 @@ impl App {
             if resp.dragged() || resp.drag_stopped() {
                 let mut next = self.overlay_settings();
                 let range = OVERLAY_VERTICAL_RANGE;
-                next.vertical = (next.vertical + resp.drag_delta().y / (size - 18.0)).clamp(*range.start(), *range.end());
+                next.vertical =
+                    (next.vertical + resp.drag_delta().y / (size - 18.0)).clamp(*range.start(), *range.end());
                 self.edit_overlay(next, resp.drag_stopped());
             }
         }
@@ -270,6 +274,7 @@ impl App {
                 "Saving to the cooler. Keep the PC on and the USB cable plugged in. This takes up to a minute.".into(),
                 AMBER,
             ),
+            Slot::Live if on && self.daemon_status.screen_off => ("Playing, but the screen is off.".into(), MUTED),
             Slot::Live if on => (format!("Playing on the LCD at {:.0} fps", self.daemon_status.fps), GREEN),
             Slot::Live => match other {
                 Some(name) => (format!("Preview only. {name} is still playing."), MUTED),
@@ -352,10 +357,10 @@ impl App {
         }
         let gap = 12.0;
         let width = ui.available_width() - 4.0;
-        let cols = ((width + gap) / (88.0 + gap)).floor().max(1.0);
+        let cols = ((width + gap) / (104.0 + gap)).floor().max(1.0);
         let size = Vec2::new(((width + gap) / cols - gap).min(120.0), 0.0);
         let disc_r = (size.x / 2.0 - 8.0).min(52.0);
-        let size = Vec2::new(size.x, disc_r * 2.0 + 76.0);
+        let size = Vec2::new(size.x, disc_r * 2.0 + 68.0);
 
         let used: Vec<(String, &str)> =
             Slot::ALL.into_iter().filter_map(|s| Some((self.current(s)?.id.clone(), s.name()))).collect();
@@ -369,6 +374,10 @@ impl App {
                     ui.end_row();
                 }
                 let resp = tile(ui, size, !busy, selected.as_ref() == Some(id), name);
+                if self.reveal && selected.as_ref() == Some(id) {
+                    self.reveal = false;
+                    resp.scroll_to_me(None);
+                }
                 if !ui.is_rect_visible(resp.rect) {
                     continue;
                 }
@@ -455,6 +464,7 @@ impl App {
             }
         };
         if ui.available_width() > 440.0 {
+            ui.spacing_mut().item_spacing.x = 28.0;
             ui.columns(2, |cols| {
                 for (i, stat) in all.into_iter().enumerate() {
                     stat_row(&mut cols[i / 3], stat);
@@ -631,7 +641,10 @@ impl App {
                         ui.label(body(format!("The last try failed: {}", f.msg), RED));
                         ui.label(body(format!("Details are in {}", update::log_path().display()), MUTED));
                     } else if can_install {
-                        ui.label(body("It is built on this PC, which takes a few minutes. The LCD pauses briefly at the end.", MUTED));
+                        ui.label(body(
+                            "It is built on this PC, which takes a few minutes. The LCD pauses briefly at the end.",
+                            MUTED,
+                        ));
                     } else {
                         ui.label(body("This copy came from a package. Update it the way you installed it.", MUTED));
                     }
@@ -656,6 +669,9 @@ impl App {
         ui.label(heading("When a new version comes out", 14.0));
         if radio(ui, can_install, prefs.check && prefs.auto_install && can_install, "Install it automatically") {
             (prefs.check, prefs.auto_install) = (true, true);
+        }
+        if !can_install {
+            ui.label(body("Not possible here: only a copy installed with install.sh can update itself.", MUTED));
         }
         if radio(ui, true, prefs.check && !(prefs.auto_install && can_install), "Tell me, and I decide") {
             (prefs.check, prefs.auto_install) = (true, false);
@@ -698,11 +714,8 @@ impl App {
             d.preview = Some((ctx.load_texture("crop", image, TextureOptions::LINEAR), fit));
         }
         let (mut add, mut cancel) = (false, false);
-        let frame = Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, EDGE))
-            .corner_radius(12)
-            .inner_margin(Margin::same(24));
+        let frame =
+            Frame::new().fill(PANEL).stroke(Stroke::new(1.0, EDGE)).corner_radius(12).inner_margin(Margin::same(24));
         let shown = egui::Modal::new(Id::unique("add"))
             .backdrop_color(Color32::from_black_alpha(184))
             .frame(frame)

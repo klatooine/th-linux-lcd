@@ -3,7 +3,7 @@
 use eframe::egui;
 use egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2, WidgetInfo, Role,
+    RichText, Role, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2, WidgetInfo,
 };
 use std::sync::Arc;
 
@@ -164,10 +164,21 @@ fn mark_row(ui: &mut Ui, enabled: bool, on: bool, round: bool, label: &str, valu
         (true, false) => EDGE,
         (false, _) => RAISED,
     };
-    let edge = if resp.hovered() || resp.has_focus() { TEXT } else if on { fill } else { dim };
+    let edge = if resp.hovered() || resp.has_focus() {
+        TEXT
+    } else if on {
+        fill
+    } else {
+        dim
+    };
     let stroke = Stroke::new(if resp.has_focus() { 2.0 } else { 1.0 }, edge);
     if round {
-        p.circle(c, 8.5, if on { RAISED } else { fill }, Stroke::new(stroke.width.max(1.5), if on { fill } else { edge }));
+        p.circle(
+            c,
+            8.5,
+            if on { RAISED } else { fill },
+            Stroke::new(stroke.width.max(1.5), if on { fill } else { edge }),
+        );
         if on {
             p.circle_filled(c, 4.5, fill);
         }

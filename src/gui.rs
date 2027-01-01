@@ -75,7 +75,12 @@ enum BgDone {
     Defaults(Result<Vec<Parts>, String>),
     VideoMade(String, Result<Video, String>),
     /// A rendition made on the way is kept even when sending it failed.
-    Uploaded { slot: Slot, item: String, made: Option<Rendition>, result: Result<(), String> },
+    Uploaded {
+        slot: Slot,
+        item: String,
+        made: Option<Rendition>,
+        result: Result<(), String>,
+    },
     BackupExported(Result<Option<(PathBuf, Exported)>, String>),
     BackupPicked(Result<Option<(PathBuf, usize)>, String>),
     BackupImported(Result<Restored, String>, bool),
@@ -240,6 +245,8 @@ pub struct App {
     panel: Panel,
     /// Selected item per slot.
     selected: [Option<String>; 3],
+    /// Scroll to the selected item, which was just added.
+    reveal: bool,
     /// Asking before writing the selected item to the cooler.
     confirm_write: bool,
     add: Option<AddDialog>,
@@ -319,6 +326,7 @@ fn peek_task(path: Option<PathBuf>) -> Result<Option<(PathBuf, RgbImage)>, Strin
             None => return Ok(None),
         },
     };
+    library::check_size(&path)?;
     let (image, _) = import::peek(&path)?;
     Ok(Some((path, image)))
 }
@@ -496,6 +504,7 @@ impl App {
             slot: Slot::Live,
             panel: Panel::Library,
             selected: Default::default(),
+            reveal: false,
             confirm_write: false,
             add: None,
             picked_backup: None,
@@ -722,7 +731,8 @@ impl App {
                     self.last_frame_time = Instant::now();
                 }
                 if due || self.preview_texture.is_none() {
-                    let path = frame_file(&frames_dir(&self.data_dir, &v.id), self.preview_frame_idx % v.frame_count + 1);
+                    let path =
+                        frame_file(&frames_dir(&self.data_dir, &v.id), self.preview_frame_idx % v.frame_count + 1);
                     if let Ok(bytes) = std::fs::read(path) {
                         self.set_preview(ctx, &bytes);
                     }
@@ -852,6 +862,9 @@ impl App {
             self.error(format!("The rotation could not be saved: {e}"));
             return;
         }
+        if self.on_device != OnDevice::default() {
+            self.say("To turn the idle picture and startup animation too, save them to the cooler again.");
+        }
         self.replay();
     }
 
@@ -973,6 +986,7 @@ impl App {
                 self.save_library();
                 self.panel = Panel::Library;
                 self.select(id);
+                self.reveal = true;
                 self.say(format!("{name} is in your library"));
             }
             BgDone::Added(Err(e)) | BgDone::VideoMade(_, Err(e)) if e == import::CANCELLED => self.say("Cancelled"),
