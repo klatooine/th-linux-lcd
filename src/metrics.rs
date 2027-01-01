@@ -124,7 +124,7 @@ pub fn ram_used_percent() -> Option<f32> {
     };
     let total = field("MemTotal:")?;
     let avail = field("MemAvailable:")?;
-    (total > 0.0).then(|| (total - avail) * 100.0 / total)
+    (total > 0.0).then_some((total - avail) * 100.0 / total)
 }
 
 /// Find the hwmon input for the CPU package temperature: Intel `coretemp`
