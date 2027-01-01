@@ -51,6 +51,12 @@ The left side shows what the cooler has for **Live**, **Idle** and **Startup**. 
 - **Rotation**: if the picture comes out sideways, open **Settings** and pick the one that looks upright. It applies to everything you send from then on.
 - Switch between Live, Idle and Startup with **Ctrl+1 / 2 / 3**.
 
+| Idle: saved in the cooler | Startup: being saved |
+|---|---|
+| ![City rain saved as the idle picture](docs/app-idle.png) | ![Ringed planet being written to the cooler as the startup animation](docs/app-startup.png) |
+| **Adding a GIF that isn't square** | **Settings** |
+| ![The add dialog, with a slider to choose what fills the circle](docs/app-add.png) | ![Settings with screen rotation, backup and updates](docs/app-settings.png) |
+
 The cooler has no way to send back what's stored on it, so for Idle and Startup the app shows what it last saved there.
 
 ## Updates
@@ -74,6 +80,8 @@ Pick **Live**, then **Stats**. You can:
 - pick a style: **Terminal**, **Retro** (amber CRT), **Metal** (chrome), **Kawaii** (bubble stickers) or **Saiyan** (anime title)
 - choose which stats to show: CPU, coolant and GPU temperature; CPU, GPU and RAM load
 - change the size, and drag the stats up or down on the preview. At larger sizes the stats rearrange into columns so they really get bigger.
+
+![The Stats panel: styles, what to show, size and height](docs/app-stats.png)
 
 The stats update every 2 seconds and are drawn on streamed GIFs only. Coolant temperature comes from the pump itself, CPU and RAM from Linux, and GPU from the NVIDIA driver or AMD's sysfs.
 
