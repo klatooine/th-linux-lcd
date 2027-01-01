@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use th_linux_lcd::backup::{self, Exported, Restored};
 use th_linux_lcd::import::{self, Control};
 use th_linux_lcd::overlay::{self, Layer};
 use th_linux_lcd::shared::{
@@ -345,6 +346,8 @@ enum BgDone {
     VideoImported(Result<Option<Video>, String>),
     StandbyImported(Result<Option<StandbyImage>, String>),
     BootImported(Result<Option<BootAnim>, String>),
+    BackupExported(Result<Option<(PathBuf, Exported)>, String>),
+    BackupImported(Result<Option<Restored>, String>),
 }
 
 struct BgTask {
@@ -392,6 +395,7 @@ fn run_cmd(cmd: &Cmd) -> Result<(), String> {
 enum Confirm {
     Upload { what: &'static str, done_msg: &'static str, target: UploadTarget },
     Delete { tab: Tab, id: String, name: String },
+    ImportBackup,
 }
 
 /// Update banner and dialog.
@@ -512,11 +516,14 @@ fn file_stem(p: &Path) -> String {
 
 /// Run a zenity file picker. `Ok(None)` if the user cancelled.
 fn pick_file(title: &str, filter: &str) -> Result<Option<PathBuf>, String> {
-    let out = Command::new("zenity")
-        .args(["--file-selection", &format!("--title={title}"), &format!("--file-filter={filter}")])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| match e.kind() {
+    zenity_file(&[&format!("--title={title}"), &format!("--file-filter={filter}")])
+}
+
+fn zenity_file(args: &[&str]) -> Result<Option<PathBuf>, String> {
+    let out =
+        Command::new("zenity").arg("--file-selection").args(args).stdin(Stdio::null()).output().map_err(|e| match e
+            .kind()
+        {
             std::io::ErrorKind::NotFound => "zenity is not installed; it is needed for the file picker".to_string(),
             _ => format!("zenity: {e}"),
         })?;
@@ -586,6 +593,50 @@ fn import_boot_task(data: &Path, ctl: &Control) -> Result<Option<BootAnim>, Stri
         thumbnail,
         id,
     }))
+}
+
+/// Ask where to save and write a backup there.
+fn export_backup_task(data: &Path) -> Result<Option<(PathBuf, Exported)>, String> {
+    let date = Command::new("date").arg("+%Y-%m-%d").output().ok().filter(|o| o.status.success());
+    let date = date.map(|o| format!("-{}", String::from_utf8_lossy(&o.stdout).trim())).unwrap_or_default();
+    let suggested = dirs::home_dir().unwrap_or_default().join(format!("th-linux-lcd-backup{date}.tar"));
+    let picked = zenity_file(&[
+        "--save",
+        "--confirm-overwrite",
+        "--title=Export Backup",
+        "--file-filter=Backup | *.tar",
+        &format!("--filename={}", suggested.display()),
+    ])?;
+    let Some(mut dest) = picked else { return Ok(None) };
+    if !dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("tar")) {
+        dest.as_mut_os_string().push(".tar");
+        // The picker only asked about overwriting the name without ".tar".
+        if dest.exists() {
+            return Err(format!("{} already exists; choose another name", dest.display()));
+        }
+    }
+    let done = backup::export(data, &dest)?;
+    Ok(Some((dest, done)))
+}
+
+fn import_backup_task(data: &Path) -> Result<Option<Restored>, String> {
+    let Some(src) = pick_file("Import Backup", "Backup | *.tar *.TAR")? else { return Ok(None) };
+    backup::import(data, &src).map(Some)
+}
+
+/// "1 item" / "3 items"
+fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Add restored items to a list, replacing entries whose files were broken.
+fn merge<T>(list: &mut Vec<T>, new: Vec<T>, id: impl Fn(&T) -> &str) {
+    for item in new {
+        match list.iter().position(|old| id(old) == id(&item)) {
+            Some(i) => list[i] = item,
+            None => list.push(item),
+        }
+    }
 }
 
 /// Write a boot animation to the device with `send`, rebuilding it from its GIF
@@ -1088,11 +1139,108 @@ impl App {
             BgDone::VideoImported(Ok(None)) | BgDone::StandbyImported(Ok(None)) | BgDone::BootImported(Ok(None)) => {
                 self.status_msg.clear();
             }
-            BgDone::VideoImported(Err(e)) | BgDone::StandbyImported(Err(e)) | BgDone::BootImported(Err(e)) => {
+            BgDone::BackupExported(Ok(None)) | BgDone::BackupImported(Ok(None)) => self.status_msg.clear(),
+            BgDone::VideoImported(Err(e))
+            | BgDone::StandbyImported(Err(e))
+            | BgDone::BootImported(Err(e))
+            | BgDone::BackupImported(Err(e)) => {
                 self.status_msg =
                     if e == import::CANCELLED { "Import cancelled".into() } else { format!("Import failed: {e}") };
             }
+
+            BgDone::BackupExported(Ok(Some((path, done)))) => {
+                let mut msg = format!("Backup saved to {} ({})", path.display(), count(done.items, "item"));
+                if done.skipped > 0 {
+                    msg += &format!("; left out {} with missing files", count(done.skipped, "item"));
+                }
+                if done.without_source > 0 {
+                    msg += &format!("; {} saved without the source GIF", count(done.without_source, "boot animation"));
+                }
+                self.status_msg = msg;
+            }
+            BgDone::BackupExported(Err(e)) => self.status_msg = format!("Error: backup not saved: {e}"),
+            BgDone::BackupImported(Ok(Some(restored))) => self.apply_backup(restored),
         }
+    }
+
+    /// Add what a backup brought to the library and apply its settings.
+    fn apply_backup(&mut self, r: Restored) {
+        let mut msg = format!("Backup imported: {} added", count(r.added(), "item"));
+        if r.existing > 0 {
+            msg += &format!(", {} already in your library", r.existing);
+        }
+        if r.damaged > 0 {
+            msg += &format!(", {} damaged and skipped", r.damaged);
+        }
+
+        self.status_msg.clear();
+        merge(&mut self.videos, r.videos, |v| &v.id);
+        merge(&mut self.standby, r.standby, |i| &i.id);
+        merge(&mut self.boot_anims, r.boot, |a| &a.id);
+        self.save_videos();
+        self.save_standby();
+        self.save_boot();
+        self.thumb_cache.clear();
+        self.preview_texture = None;
+        self.selected_video = self.selected_video.take().or_else(|| self.videos.first().map(|v| v.id.clone()));
+        self.selected_standby = self.selected_standby.take().or_else(|| self.standby.first().map(|i| i.id.clone()));
+        self.selected_boot = self.selected_boot.take().or_else(|| self.boot_anims.first().map(|a| a.id.clone()));
+
+        let old_rotation = self.settings.rotation;
+        if let Some(settings) = r.settings {
+            self.settings = settings;
+            if let Err(e) = shared::save_settings(&self.data_dir, &self.settings) {
+                self.status_msg = format!("Error: {e}");
+            }
+        }
+        if let Some(prefs) = r.updates {
+            self.updates.prefs = prefs;
+            if let Err(e) = update::save_prefs(&self.data_dir, &prefs) {
+                self.status_msg = format!("Error: {e}");
+            }
+        }
+        // The daemon owns the overlay settings and the autoplay entry; write
+        // them directly only when it is not running.
+        let daemon = daemon_reachable();
+        if let Some(settings) = r.overlay {
+            if daemon {
+                self.overlay_edit = Some((settings, Instant::now()));
+                self.send(Cmd::SetOverlay { settings }, None);
+            } else if let Err(e) = shared::save_overlay_settings(&self.data_dir, &settings) {
+                self.status_msg = format!("Error: {e}");
+            }
+        }
+        // Keep what is playing (at the new rotation), else resume what the backup was playing.
+        let playing = shared::load_autoplay(&self.data_dir);
+        let resume = match &playing {
+            Some(_) if self.settings.rotation == old_rotation => None,
+            Some(_) => playing,
+            None => r.autoplay,
+        };
+        if let Some(v) = resume.and_then(|id| self.videos.iter().find(|v| v.id == id).cloned()) {
+            if daemon {
+                self.send(self.play_cmd(&v), None);
+            } else if let Err(e) = shared::save_autoplay(&self.data_dir, Some(&v.id)) {
+                self.status_msg = format!("Error: {e}");
+            }
+        }
+
+        // Anything above that failed left its message; don't hide it.
+        if self.status_msg.is_empty() {
+            self.status_msg = msg;
+        } else {
+            self.status_msg = format!("{} ({msg})", self.status_msg);
+        }
+    }
+
+    fn export_backup(&mut self) {
+        let data = self.data_dir.clone();
+        self.spawn_bg("Exporting backup...", move || BgDone::BackupExported(export_backup_task(&data)));
+    }
+
+    fn import_backup(&mut self) {
+        let data = self.data_dir.clone();
+        self.spawn_bg("Importing backup...", move || BgDone::BackupImported(import_backup_task(&data)));
     }
 
     fn add_item(&mut self) {
@@ -1420,6 +1568,25 @@ impl App {
                         if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.updates.dialog_open = true;
                         }
+                    });
+                    ui.add_space(6.0);
+                    let idle = self.bg_task.is_none();
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding.x = 4.0;
+                        let hint = "Save your library and settings to a file";
+                        if toggle_chip(ui, idle, "EXPORT", true, 50.0).on_hover_text(hint).clicked() {
+                            self.export_backup();
+                        }
+                        let hint = "Restore your library and settings from a backup file";
+                        if toggle_chip(ui, idle, "IMPORT", true, 50.0).on_hover_text(hint).clicked() {
+                            self.confirm = Some(Confirm::ImportBackup);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(mono("BACKUP", 9.5, TEXT_FAINT));
                     });
                 });
             });
@@ -1879,6 +2046,15 @@ impl App {
             Confirm::Delete { name, .. } => {
                 ("Delete from library?", format!("Remove \"{name}\" from your library?"), "DELETE", RED)
             }
+            Confirm::ImportBackup => (
+                "Import a backup?",
+                "This adds the backup's animations and images to your library. Nothing in your library is removed.\n\n\
+                 Your screen rotation, stats and update settings are replaced with the ones in the backup.\n\n\
+                 Nothing is written to the cooler's flash memory."
+                    .into(),
+                "CHOOSE FILE",
+                GREEN,
+            ),
         };
 
         dim_backdrop(ctx, "confirm_backdrop");
@@ -1923,6 +2099,7 @@ impl App {
             Some(true) => match self.confirm.take() {
                 Some(Confirm::Upload { what, done_msg, target }) => self.start_upload(what, done_msg, target),
                 Some(Confirm::Delete { tab, id, .. }) => self.delete_item(tab, &id),
+                Some(Confirm::ImportBackup) => self.import_backup(),
                 None => {}
             },
             Some(false) => self.confirm = None,
