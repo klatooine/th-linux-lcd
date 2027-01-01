@@ -19,6 +19,7 @@ Stream GIFs to the screen with live PC stats on top, set the standby image, and 
 - **Stats on the screen**: CPU, coolant and GPU temperature, plus CPU, GPU and RAM load, drawn on top of the streamed GIF. See [below](#stats-on-the-screen).
 - **Screen rotation**: set it once to match how your cooler is mounted, and it applies to everything you send.
 - **Screen on/off** and a **tray icon** that shows the status and opens the app.
+- **Updates**: get a notification when a new version is out, and install it with one click or automatically. See [below](#updates).
 - **Plug and play**: unplug the cooler's USB and streaming pauses; plug it back in and it picks up again.
 
 ## Install
@@ -31,7 +32,7 @@ bash install.sh
 
 The installer works on Arch/CachyOS, Debian/Ubuntu, Fedora and openSUSE. It asks for your sudo password once to install packages and a USB permission rule. It then builds the app, installs it to `~/.local/bin`, and starts the background service and the tray icon.
 
-Run it again to update. To remove everything except your library: `bash install.sh --uninstall`.
+The app tells you about new versions and can install them itself, see [Updates](#updates). To remove everything except your library: `bash install.sh --uninstall`.
 
 On Arch you can also run `makepkg -si` instead, then `systemctl --user enable --now th-linux-lcd`.
 
@@ -47,6 +48,17 @@ Open **TH Linux LCD** from your app menu, click the tray icon, or run `th-linux-
 - Switch tabs with **Ctrl+1 / 2 / 3**.
 
 The cooler has no way to send back what's stored on it, so the app marks the items it last wrote with **ON LCD**.
+
+## Updates
+
+When a new version is tagged on `master`, you get a desktop notification with **Update now**, and the app shows a banner. Click the version number at the bottom left of the app to check right away or to change these settings:
+
+- **Notify me about new versions** (on by default): looks for a new tag on GitHub every 6 hours while the tray icon or the app is running.
+- **Install new versions automatically** (off by default): installs them in the background and tells you when it's done.
+
+An update is built on your PC, which takes a few minutes. It doesn't need your password. Streaming pauses for a moment while the background service restarts, and if the build fails, the version you have stays in place. From a terminal, run `th-linux-lcd --update`.
+
+If a version needs something only root can change, or the app is older than 0.2.0, update by hand with `git pull && bash install.sh`. If you installed with `makepkg`, the app only notifies you; update with `git pull && makepkg -si`.
 
 ## Stats on the screen
 
@@ -86,7 +98,7 @@ The [docs](docs/) folder covers the USB protocol and how it was reverse-engineer
 
 ## Requirements
 
-`libusb`, `python3` with Pillow, and `zenity`; the installer sets these up. Building needs Rust 1.89 or newer, which the installer also handles.
+`libusb`, `python3` with Pillow, `zenity`, and `git` for updates; the installer sets these up. Building needs Rust 1.89 or newer, which the installer also handles.
 
 ## License
 

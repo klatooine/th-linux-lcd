@@ -3197,6 +3197,7 @@ dependencies = [
  "serde_json",
  "tar",
  "uuid",
+ "zbus 5.19.0",
 ]
 
 [[package]]

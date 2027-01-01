@@ -8,7 +8,8 @@ url="https://github.com/klatooine/th-linux-lcd"
 license=('MIT')
 depends=('libusb' 'python' 'python-pillow' 'gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'hicolor-icon-theme')
 makedepends=('cargo' 'git')
-optdepends=('zenity: file picker for importing GIFs and images'
+optdepends=('git: notifications about new versions'
+            'zenity: file picker for importing GIFs and images'
             'snixembed: tray icon on desktops without StatusNotifierItem support')
 install=th-linux-lcd.install
 source=("$pkgname::git+$url.git#tag=v$pkgver")
