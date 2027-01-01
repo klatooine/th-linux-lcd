@@ -2,13 +2,14 @@
 
 ## Overview
 
-`th-linux-lcd` is a single binary that runs in two modes:
+`th-linux-lcd` is a single binary that runs in these modes:
 
 | Mode | Command | Role |
 |------|---------|------|
 | GUI | `th-linux-lcd` | Renders the UI, sends commands over Unix socket |
 | Daemon | `th-linux-lcd --daemon` | Owns the USB device, streams frames, handles uploads |
 | Tray | `th-linux-lcd --tray` | StatusNotifierItem icon: shows status, opens the GUI, quick actions |
+| Updater | `th-linux-lcd --update` | Installs the newest version tagged on master, then exits |
 
 Each mode is single-instance per user, enforced with a lock file in `$XDG_RUNTIME_DIR` (`th-lcd.lock`, `th-lcd-gui.lock`, `th-lcd-tray.lock`). A second GUI launch connects to `th-lcd-gui.sock`, asks the running window to come forward, and exits. The tray polls the daemon's `Status` every 2 s and never touches USB itself.
 

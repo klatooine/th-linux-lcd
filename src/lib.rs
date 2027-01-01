@@ -3,6 +3,8 @@
 
 pub mod import;
 pub mod metrics;
+pub mod notify;
 pub mod overlay;
 pub mod shared;
+pub mod update;
 pub mod usb;

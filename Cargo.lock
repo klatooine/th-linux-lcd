@@ -3176,6 +3176,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+ "zbus 5.19.0",
 ]
 
 [[package]]
