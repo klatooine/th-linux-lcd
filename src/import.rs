@@ -5,41 +5,59 @@
 //! long animation never has to fit in memory.
 
 use crate::shared::{
-    self, BOOT_FRAMES, BOOT_FRAME_BUDGET, MAX_BOOT_FPS, MAX_STANDBY_BYTES, MAX_STREAM_FRAMES, STREAM_FRAME_BUDGET,
+    self, BOOT_FRAMES, BOOT_FRAME_BUDGET, MAX_STANDBY_BYTES, MAX_STREAM_FRAMES, MIN_BOOT_TIMING_MS,
+    STREAM_FRAME_BUDGET, STREAM_MIN_FRAME_MS,
 };
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
-/// argv: src out_dir max_frames budget  →  stdout: {"n": int, "fps": float}
+/// argv: src out_dir max_frames budget min_ms  →  stdout: {"n": int, "fps": float}
+///
+/// Quality: as high as fits in 16 KB, but never below 25 unless the frame would
+/// exceed `budget`.
 const VIDEO_SCRIPT: &str = r#"
-import io, json, os, sys
+import bisect, io, json, os, sys
 from PIL import Image
-src, out, max_frames, budget = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+src, out, max_frames, budget, min_ms = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
 os.makedirs(out, exist_ok=True)
 img = Image.open(src)
+# Real playback speed: sample the animation at a constant rate, no faster than
+# one frame per min_ms, over its whole length.
 total = getattr(img, 'n_frames', 1)
-n = min(total, max_frames)
-wanted = set(range(0, total, max(total // n, 1))[:n])
-written = duration = 0
+ends, duration = [], 0
 for i in range(total):
     img.seek(i)
     duration += img.info.get('duration') or 50
-    if i not in wanted:
-        continue
+    ends.append(duration)
+shortest = min(b - a for a, b in zip([0] + ends, ends))
+n = min(max(duration // min(max(shortest, min_ms), 1000), 1), max_frames)
+uses = {}
+for k in range(n):
+    i = bisect.bisect_right(ends, k * duration // n)
+    uses[i] = uses.get(i, 0) + 1
+written = 0
+for i in sorted(uses):
+    img.seek(i)
     frame = img.convert('RGB').resize((480, 480), Image.LANCZOS)
-    q = 25
+    q = 75
     while True:
         b = io.BytesIO()
         frame.save(b, 'JPEG', quality=q, subsampling='4:4:4', dpi=(96, 96))
-        if len(b.getvalue()) <= budget or q <= 5:
+        size = len(b.getvalue())
+        if size <= 16384 or (q <= 25 and size <= budget) or q <= 5:
             break
         q -= 5
-    written += 1
-    with open(os.path.join(out, f'f{written:05}.jpg'), 'wb') as f:
-        f.write(b.getvalue())
-fps = min(max(1000.0 * total / max(duration, 1), 5.0), 20.0)
+    for _ in range(uses[i]):
+        written += 1
+        with open(os.path.join(out, f'f{written:05}.jpg'), 'wb') as f:
+            f.write(b.getvalue())
+    print(f'progress {written * 100 // n}', flush=True)
+fps = 1000.0 * n / duration
 print(json.dumps({"n": written, "fps": fps}))
 "#;
 
@@ -47,10 +65,11 @@ print(json.dumps({"n": written, "fps": fps}))
 /// 4:4:4, written atomically.
 const STANDBY_SCRIPT: &str = r#"
 import io, os, sys
-from PIL import Image
+from PIL import Image, ImageOps
 src, dest, budget, rotation = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 img = Image.open(src)
 img.seek(0)
+img = ImageOps.exif_transpose(img)  # phone photos store their orientation as a tag
 img = img.convert('RGB').resize((480, 480), Image.LANCZOS)
 if rotation:
     img = img.rotate(-rotation, expand=False)
@@ -69,24 +88,35 @@ with open(tmp, 'wb') as f:
 os.replace(tmp, dest)
 "#;
 
-/// argv: src tmp_dir rotation frames budget max_fps  →  {"n": int, "fps": float}
+/// argv: src tmp_dir rotation frames budget min_ms  →  {"n": int, "fps": float}
 /// Frames are f00000.jpg … (0-based), 4:2:0, padded to `frames` by repeating the last.
+/// Never slower than 5 fps (the slowest rate seen working), so a GIF longer than
+/// 8 s is shown whole but speeded up.
 const BOOT_SCRIPT: &str = r#"
-import io, json, os, shutil, sys
+import bisect, io, json, os, shutil, sys
 from PIL import Image
 src, tmp = sys.argv[1], sys.argv[2]
-rotation, target, budget, max_fps = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6])
+rotation, target, budget, min_ms = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+max_frames = target
 os.makedirs(tmp, exist_ok=True)
 img = Image.open(src)
+# Real playback speed: sample the animation at a constant rate, no faster than
+# one frame per min_ms, over its whole length.
 total = getattr(img, 'n_frames', 1)
-n = min(total, target)
-wanted = set(range(0, total, max(total // n, 1))[:n])
-written = duration = 0
+ends, duration = [], 0
 for i in range(total):
     img.seek(i)
-    duration += img.info.get('duration') or 80
-    if i not in wanted:
-        continue
+    duration += img.info.get('duration') or 50
+    ends.append(duration)
+shortest = min(b - a for a, b in zip([0] + ends, ends))
+n = min(max(duration // min(max(shortest, min_ms), 1000), 1), max_frames)
+uses = {}
+for k in range(n):
+    i = bisect.bisect_right(ends, k * duration // n)
+    uses[i] = uses.get(i, 0) + 1
+written = 0
+for i in sorted(uses):
+    img.seek(i)
     r = img.convert('RGB').resize((480, 480), Image.LANCZOS)
     if rotation:
         r = r.rotate(-rotation, expand=False)
@@ -99,28 +129,99 @@ for i in range(total):
         if q <= 20:
             sys.exit(f'frame {i} is too detailed: {len(b.getvalue())} bytes at quality 20 exceeds {budget}')
         q -= 5
-    with open(os.path.join(tmp, f'f{written:05}.jpg'), 'wb') as f:
-        f.write(b.getvalue())
-    written += 1
+    for _ in range(uses[i]):
+        with open(os.path.join(tmp, f'f{written:05}.jpg'), 'wb') as f:
+            f.write(b.getvalue())
+        written += 1
+    print(f'progress {written * 100 // n}', flush=True)
 last = os.path.join(tmp, f'f{written - 1:05}.jpg')
 while written < target:
     shutil.copyfile(last, os.path.join(tmp, f'f{written:05}.jpg'))
     written += 1
-fps = min(max(1000.0 * total / max(duration, 1), 5.0), max_fps)
+fps = max(1000.0 * n / duration, 5.0)
 print(json.dumps({"n": written, "fps": fps}))
 "#;
 
-fn run_python(script: &str, args: &[&OsStr]) -> Result<String, String> {
-    let out = Command::new("python3")
+/// An import that takes longer than this is stopped.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const CANCELLED: &str = "cancelled";
+
+/// Lets another thread follow and cancel a running import.
+#[derive(Default)]
+pub struct Control {
+    percent: AtomicU8,
+    cancel: AtomicBool,
+}
+
+impl Control {
+    /// Share of frames converted so far, 0..=100.
+    pub fn percent(&self) -> u8 {
+        self.percent.load(Ordering::Relaxed)
+    }
+
+    /// Stop the import; it then fails with `CANCELLED`.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// Run a script and return the last line it prints. `progress N` lines update `ctl`.
+fn run_python(script: &str, args: &[&OsStr], ctl: &Control, timeout: Duration) -> Result<String, String> {
+    let mut child = Command::new("python3")
         .arg("-c")
         .arg(script)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not run python3: {e}"))?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    let (stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let started = Instant::now();
+    let (status, last, stderr) = std::thread::scope(|s| {
+        let out = s.spawn(move || {
+            let mut last = String::new();
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                match line.strip_prefix("progress ").and_then(|p| p.parse().ok()) {
+                    Some(p) => ctl.percent.store(p, Ordering::Relaxed),
+                    None => last = line,
+                }
+            }
+            last
+        });
+        let err = s.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let status = loop {
+            let stop = if ctl.cancelled() {
+                Some(CANCELLED.to_string())
+            } else if started.elapsed() > timeout {
+                Some(format!("stopped after {} minutes; try a smaller file", timeout.as_secs() / 60))
+            } else {
+                None
+            };
+            if let Some(reason) = stop {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(reason);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+                Err(e) => break Err(e.to_string()),
+            }
+        };
+        (status, out.join().unwrap_or_default(), err.join().unwrap_or_default())
+    });
+    if status?.success() {
+        return Ok(last.trim().to_string());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
     if stderr.contains("No module named 'PIL'") {
         return Err("Python Pillow is not installed (python3-pillow / python-pillow)".into());
     }
@@ -146,7 +247,7 @@ impl Drop for TempDir {
 
 /// Extract up to `MAX_STREAM_FRAMES` streaming frames from a GIF into
 /// `out_dir`. On failure `out_dir` is removed.
-pub fn import_video(src: &Path, out_dir: &Path) -> Result<(usize, f32), String> {
+pub fn import_video(src: &Path, out_dir: &Path, ctl: &Control) -> Result<(usize, f32), String> {
     let result = run_python(
         VIDEO_SCRIPT,
         &[
@@ -154,7 +255,10 @@ pub fn import_video(src: &Path, out_dir: &Path) -> Result<(usize, f32), String> 
             out_dir.as_os_str(),
             OsStr::new(&MAX_STREAM_FRAMES.to_string()),
             OsStr::new(&STREAM_FRAME_BUDGET.to_string()),
+            OsStr::new(&STREAM_MIN_FRAME_MS.to_string()),
         ],
+        ctl,
+        IMPORT_TIMEOUT,
     )
     .and_then(|s| parse_n_fps(&s))
     .and_then(|(n, fps)| if n == 0 { Err("GIF has no frames".into()) } else { Ok((n, fps)) });
@@ -166,10 +270,11 @@ pub fn import_video(src: &Path, out_dir: &Path) -> Result<(usize, f32), String> 
 
 /// Convert any image (first frame) to a 480×480 standby JPEG at `dest`,
 /// rotated clockwise by `rotation` degrees (0 when importing into the library).
-pub fn import_standby(src: &Path, dest: &Path, rotation: i32) -> Result<(), String> {
+pub fn import_standby(src: &Path, dest: &Path, rotation: i32, ctl: &Control) -> Result<(), String> {
     let budget = MAX_STANDBY_BYTES.to_string();
     let rotation = shared::normalize_rotation(rotation).to_string();
-    run_python(STANDBY_SCRIPT, &[src.as_os_str(), dest.as_os_str(), OsStr::new(&budget), OsStr::new(&rotation)])?;
+    let args = [src.as_os_str(), dest.as_os_str(), OsStr::new(&budget), OsStr::new(&rotation)];
+    run_python(STANDBY_SCRIPT, &args, ctl, IMPORT_TIMEOUT)?;
     let data = fs::read(dest).map_err(|e| e.to_string())?;
     shared::validate_standby_jpeg(&data).inspect_err(|_| {
         let _ = fs::remove_file(dest);
@@ -178,7 +283,12 @@ pub fn import_standby(src: &Path, dest: &Path, rotation: i32) -> Result<(), Stri
 
 /// Build a validated boot container from a GIF and write it atomically to
 /// `out_path`. Returns (frames, fps, base64 thumbnail of the first frame).
-pub fn build_boot_from_gif(src: &Path, rotation: i32, out_path: &Path) -> Result<(usize, f32, String), String> {
+pub fn build_boot_from_gif(
+    src: &Path,
+    rotation: i32,
+    out_path: &Path,
+    ctl: &Control,
+) -> Result<(usize, f32, String), String> {
     let mut tmp_name = out_path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".frames");
     let tmp = TempDir(out_path.with_file_name(tmp_name));
@@ -192,8 +302,10 @@ pub fn build_boot_from_gif(src: &Path, rotation: i32, out_path: &Path) -> Result
             OsStr::new(&rotation.rem_euclid(360).to_string()),
             OsStr::new(&BOOT_FRAMES.to_string()),
             OsStr::new(&BOOT_FRAME_BUDGET.to_string()),
-            OsStr::new(&MAX_BOOT_FPS.to_string()),
+            OsStr::new(&MIN_BOOT_TIMING_MS.to_string()),
         ],
+        ctl,
+        IMPORT_TIMEOUT,
     )?;
     let (n, fps) = parse_n_fps(&stdout)?;
 
@@ -206,4 +318,116 @@ pub fn build_boot_from_gif(src: &Path, rotation: i32, out_path: &Path) -> Result
     // The container holds rotated frames; show the thumbnail upright.
     let thumb = frames.first().map(|f| shared::thumbnail_upright(f, rotation)).unwrap_or_default();
     Ok((n, fps, thumb))
+}
+
+#[cfg(test)]
+mod tests {
+    //! These run the real scripts, so they need python3 with Pillow.
+    use super::*;
+
+    fn temp() -> TempDir {
+        let dir = std::env::temp_dir().join(format!("th-lcd-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    /// Runs Python that writes the image at argv[1].
+    fn make(path: &Path, script: &str) {
+        run_python(script, &[path.as_os_str()], &Control::default(), IMPORT_TIMEOUT).unwrap();
+    }
+
+    /// A GIF with the given frame durations (ms); frame i is a grey of value i * 255 / (n - 1).
+    fn gif(path: &Path, durations: &str) {
+        make(
+            path,
+            &format!(
+                "import sys\nfrom PIL import Image\nd = {durations}\n\
+                 f = [Image.new('L', (32, 32), i * 255 // max(len(d) - 1, 1)) for i in range(len(d))]\n\
+                 f[0].save(sys.argv[1], save_all=True, append_images=f[1:], duration=d)"
+            ),
+        );
+    }
+
+    fn grey(jpeg: &[u8]) -> u8 {
+        image::load_from_memory(jpeg).unwrap().to_luma8().get_pixel(240, 240).0[0]
+    }
+
+    /// (frames, seconds played, grey of first and last frame)
+    fn stream(durations: &str) -> (usize, f32, u8, u8) {
+        let dir = temp();
+        let (src, out) = (dir.0.join("a.gif"), dir.0.join("out"));
+        gif(&src, durations);
+        let ctl = Control::default();
+        let (n, fps) = import_video(&src, &out, &ctl).unwrap();
+        assert_eq!(ctl.percent(), 100);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), n);
+        let frame = |i| grey(&fs::read(shared::frame_file(&out, i)).unwrap());
+        (n, n as f32 / fps, frame(1), frame(n))
+    }
+
+    #[test]
+    fn gifs_keep_their_speed_and_ending() {
+        // (durations, expected frames, expected seconds)
+        for (d, frames, secs) in [
+            ("[50] * 50", 50, 2.5),
+            ("[50] * 119", 119, 5.95),
+            ("[100] * 20", 20, 2.0),
+            ("[20] * 100", 40, 2.0),         // 50 fps source: fewer frames, same speed
+            ("[1000] + [50] * 20", 40, 2.0), // a long hold stays long
+            ("[3000] * 2", 6, 6.0),          // slideshow slower than 1 fps
+        ] {
+            let (n, played, first, last) = stream(d);
+            assert_eq!(n, frames, "{d}");
+            assert!((played - secs).abs() < 0.01, "{d}: {played} s");
+            assert!(first < 5 && last > 245, "{d}: {first}..{last}");
+        }
+    }
+
+    #[test]
+    fn very_long_gif_is_sampled_over_its_whole_length() {
+        let (n, played, first, last) = stream("[50] * (600 + 300)");
+        assert_eq!(n, MAX_STREAM_FRAMES);
+        assert!((played - 45.0).abs() < 0.01, "{played} s");
+        assert!(first < 5 && last > 245, "{first}..{last}");
+    }
+
+    #[test]
+    fn boot_animation_keeps_its_speed_and_ending() {
+        let dir = temp();
+        let (src, out) = (dir.0.join("a.gif"), dir.0.join("a.bootanim"));
+        gif(&src, "[50] * 79");
+        let (n, fps, thumb) = build_boot_from_gif(&src, 90, &out, &Control::default()).unwrap();
+        assert_eq!(n, BOOT_FRAMES);
+        assert!((n as f32 / fps - 3.95).abs() < 0.01, "{fps} fps");
+        assert!(!thumb.is_empty());
+        let c = fs::read(&out).unwrap();
+        shared::validate_boot_container(&c).unwrap();
+        assert!(grey(&c[c.windows(3).rposition(|w| w == [0xFF, 0xD8, 0xFF]).unwrap()..]) > 240);
+    }
+
+    #[test]
+    fn photo_orientation_tag_is_applied() {
+        let dir = temp();
+        let (src, out) = (dir.0.join("a.jpg"), dir.0.join("b.jpg"));
+        // Left half white, tagged "rotate 90° clockwise to view": the top must be white.
+        make(
+            &src,
+            "import sys\nfrom PIL import Image\ni = Image.new('L', (400, 200))\ni.paste(255, (0, 0, 200, 200))\n\
+             e = Image.Exif()\ne[274] = 6\ni.save(sys.argv[1], exif=e)",
+        );
+        import_standby(&src, &out, 0, &Control::default()).unwrap();
+        let img = image::open(&out).unwrap().to_luma8();
+        assert!(img.get_pixel(240, 60).0[0] > 240 && img.get_pixel(240, 420).0[0] < 15);
+    }
+
+    #[test]
+    fn scripts_can_be_cancelled_and_time_out() {
+        let sleep = "import time; time.sleep(30)";
+        let t = Instant::now();
+        let ctl = Control::default();
+        assert!(run_python(sleep, &[], &ctl, Duration::from_millis(50)).unwrap_err().contains("stopped after"));
+        ctl.cancel();
+        assert_eq!(run_python(sleep, &[], &ctl, IMPORT_TIMEOUT).unwrap_err(), CANCELLED);
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
 }
