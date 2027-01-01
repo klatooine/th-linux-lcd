@@ -3,23 +3,49 @@
 //! at runtime if the driver is present) or amdgpu sysfs.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How often to look again for sensors that were not found (a driver may load
+/// after the daemon starts).
+const PROBE_RETRY: Duration = Duration::from_secs(30);
 
 /// Samples host metrics; keeps state between calls for CPU load deltas.
 #[derive(Default)]
 pub struct Sampler {
     cpu_prev: Option<(u64, u64)>,
-    /// `None` = not searched yet; `Some(None)` = no sensor found.
-    cpu_temp_path: Option<Option<PathBuf>>,
-    nvml: Option<Option<nvml_wrapper::Nvml>>,
+    cpu_temp_path: Probe<PathBuf>,
+    nvml: Probe<nvml_wrapper::Nvml>,
     /// amdgpu (busy_percent, temp input) paths.
-    amd: Option<Option<(PathBuf, Option<PathBuf>)>>,
+    amd: Probe<(PathBuf, Option<PathBuf>)>,
+}
+
+/// A lazily found sensor; a failed search is repeated every `PROBE_RETRY`.
+struct Probe<T> {
+    found: Option<T>,
+    last_try: Option<Instant>,
+}
+
+impl<T> Default for Probe<T> {
+    fn default() -> Self {
+        Self { found: None, last_try: None }
+    }
+}
+
+impl<T> Probe<T> {
+    fn get(&mut self, now: Instant, find: impl FnOnce() -> Option<T>) -> Option<&T> {
+        if self.found.is_none() && self.last_try.is_none_or(|t| now.duration_since(t) >= PROBE_RETRY) {
+            self.last_try = Some(now);
+            self.found = find();
+        }
+        self.found.as_ref()
+    }
 }
 
 impl Sampler {
     /// CPU package temperature in °C.
     pub fn cpu_temp(&mut self) -> Option<f32> {
-        let path = self.cpu_temp_path.get_or_insert_with(find_cpu_temp_sensor).as_ref()?;
+        let path = self.cpu_temp_path.get(Instant::now(), find_cpu_temp_sensor)?;
         let milli: f32 = fs::read_to_string(path).ok()?.trim().parse().ok()?;
         Some(milli / 1000.0)
     }
@@ -48,7 +74,7 @@ impl Sampler {
 impl Sampler {
     /// GPU (temperature °C, load %) for the first GPU found.
     pub fn gpu(&mut self) -> (Option<f32>, Option<f32>) {
-        if let Some(nvml) = self.nvml.get_or_insert_with(|| nvml_wrapper::Nvml::init().ok()) {
+        if let Some(nvml) = self.nvml.get(Instant::now(), || nvml_wrapper::Nvml::init().ok()) {
             if let Ok(dev) = nvml.device_by_index(0) {
                 let temp =
                     dev.temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu).ok().map(|t| t as f32);
@@ -58,15 +84,18 @@ impl Sampler {
                 }
             }
         }
-        let Some((busy, temp)) = self.amd.get_or_insert_with(find_amdgpu) else { return (None, None) };
+        let found = self.amd.get(Instant::now(), || find_amdgpu(Path::new("/sys/class/drm")));
+        let Some((busy, temp)) = found else { return (None, None) };
         let read = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<f32>().ok();
         (temp.as_ref().and_then(read).map(|t| t / 1000.0), read(busy))
     }
 }
 
-/// First amdgpu card: (gpu_busy_percent, hwmon temp1_input).
-fn find_amdgpu() -> Option<(PathBuf, Option<PathBuf>)> {
-    for card in fs::read_dir("/sys/class/drm").ok()?.flatten() {
+/// The amdgpu card with the most video memory, so a discrete card wins over
+/// integrated graphics: (gpu_busy_percent, hwmon temp1_input).
+fn find_amdgpu(drm: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let mut best: Option<(u64, (PathBuf, Option<PathBuf>))> = None;
+    for card in fs::read_dir(drm).ok()?.flatten() {
         let dev = card.path().join("device");
         let busy = dev.join("gpu_busy_percent");
         if !busy.exists() {
@@ -78,9 +107,13 @@ fn find_amdgpu() -> Option<(PathBuf, Option<PathBuf>)> {
             .and_then(|e| e.ok())
             .map(|e| e.path().join("temp1_input"))
             .filter(|p| p.exists());
-        return Some((busy, temp));
+        let vram =
+            fs::read_to_string(dev.join("mem_info_vram_total")).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if best.as_ref().is_none_or(|(v, _)| vram > *v) {
+            best = Some((vram, (busy, temp)));
+        }
     }
-    None
+    best.map(|(_, gpu)| gpu)
 }
 
 /// Memory in use (MemTotal − MemAvailable) in percent.
@@ -147,5 +180,34 @@ impl Sampler {
             gpu_load,
             ram: ram_used_percent(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discrete_amd_gpu_wins_over_integrated() {
+        let drm = std::env::temp_dir().join(format!("th-lcd-test-{}", uuid::Uuid::new_v4()));
+        for (card, vram) in [("card0", "536870912"), ("card1", "17163091968"), ("card2", "1073741824")] {
+            let dev = drm.join(card).join("device");
+            fs::create_dir_all(&dev).unwrap();
+            fs::write(dev.join("gpu_busy_percent"), "1").unwrap();
+            fs::write(dev.join("mem_info_vram_total"), vram).unwrap();
+        }
+        let found = find_amdgpu(&drm);
+        fs::remove_dir_all(&drm).unwrap();
+        assert_eq!(found.unwrap().0, drm.join("card1/device/gpu_busy_percent"));
+    }
+
+    #[test]
+    fn missing_sensor_is_searched_again_later() {
+        let mut p = Probe::default();
+        let t = Instant::now();
+        assert!(p.get(t, || None::<u8>).is_none());
+        assert!(p.get(t + PROBE_RETRY / 2, || Some(1)).is_none(), "not on every sample");
+        assert_eq!(p.get(t + PROBE_RETRY, || Some(2)), Some(&2));
+        assert_eq!(p.get(t + PROBE_RETRY * 3, || Some(3)), Some(&2), "kept once found");
     }
 }

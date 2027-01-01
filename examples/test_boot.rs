@@ -114,9 +114,12 @@ fn main() -> ExitCode {
     };
 
     println!("\n[4] Uploading");
-    if let Err(e) = usb::upload(&dev, usb::Slot::Boot, &container) {
-        eprintln!("\n✗ Upload failed (commit not sent): {e}");
-        return ExitCode::FAILURE;
+    let result = usb::upload(&dev, usb::Slot::Boot, &container);
+    if let Err(e) = &result {
+        eprintln!("\n✗ Upload failed: {e}");
+        if !e.flash_started {
+            return ExitCode::FAILURE; // the commit was never sent
+        }
     }
 
     let secs = shared::BOOT_FLASH_SETTLE.as_secs();
@@ -125,6 +128,10 @@ fn main() -> ExitCode {
         print!("\r    {left:>3}s ");
         let _ = std::io::stdout().flush();
         std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    if result.is_err() {
+        println!("\r\nThe boot slot may be incomplete. Upload again.");
+        return ExitCode::FAILURE;
     }
     println!("\r\n✓ Upload complete. Power-cycle the cooler to see the animation.");
     ExitCode::SUCCESS
