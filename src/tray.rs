@@ -11,8 +11,10 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use th_linux_lcd::shared::{self, Cmd, DaemonStatus, Resp};
+use th_linux_lcd::update;
 
 const POLL: Duration = Duration::from_secs(2);
+const UPDATE_POLL: Duration = Duration::from_secs(60);
 const ICON_SIZES: [i32; 4] = [22, 32, 48, 64];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,6 +94,7 @@ struct Tray {
     state: State,
     playing: Option<String>,
     stats: String,
+    update: update::State,
     gui_children: Vec<Child>,
 }
 
@@ -107,6 +110,32 @@ impl Tray {
 
     fn reap(&mut self) {
         self.gui_children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    }
+
+    /// Menu entry for a new version, if there is one.
+    fn update_item(&self) -> Option<MenuItem<Self>> {
+        let version = self.update.available()?;
+        let installing = self.update.installing().is_some();
+        let can_install = update::can_self_update();
+        let label = match (installing, can_install) {
+            (true, _) => format!("Installing {version}..."),
+            (false, true) => format!("Update to {version}"),
+            (false, false) => format!("{version} is available"),
+        };
+        let item = StandardItem {
+            label,
+            icon_name: "system-software-update".into(),
+            enabled: !installing,
+            activate: Box::new(move |_| {
+                if !can_install {
+                    update::open_url(&update::changes_url(version));
+                } else if let Err(e) = update::start_install() {
+                    eprintln!("[tray] {e}");
+                }
+            }),
+            ..Default::default()
+        };
+        Some(item.into())
     }
 
     fn status_text(&self) -> String {
@@ -146,7 +175,7 @@ impl ksni::Tray for Tray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let device_ready = !matches!(self.state, State::NoDaemon | State::NoDevice | State::WritingFlash);
-        vec![
+        let mut items = vec![
             StandardItem {
                 label: "Open TH Linux LCD".into(),
                 icon_name: "window-new".into(),
@@ -186,7 +215,11 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ];
+        if let Some(item) = self.update_item() {
+            items.insert(1, item);
+        }
+        items
     }
 }
 
@@ -204,7 +237,13 @@ pub fn run() -> i32 {
         }
     };
 
-    let tray = Tray { state: State::NoDaemon, playing: None, stats: String::new(), gui_children: Vec::new() };
+    let tray = Tray {
+        state: State::NoDaemon,
+        playing: None,
+        stats: String::new(),
+        update: update::State::load(),
+        gui_children: Vec::new(),
+    };
     // At login the panel may not be up yet; wait for it instead of failing.
     let handle = match tray.assume_sni_available(true).spawn() {
         Ok(h) => h,
@@ -213,6 +252,21 @@ pub fn run() -> i32 {
             return 1;
         }
     };
+
+    {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            let mut poller = update::Poller::new();
+            loop {
+                let state = poller.tick();
+                let tray = handle.clone();
+                update::notify_available(&state, move || {
+                    tray.update(|t| t.open_gui());
+                });
+                std::thread::sleep(UPDATE_POLL);
+            }
+        });
+    }
 
     let data = shared::data_dir();
     let mut playing_id: Option<String> = None;
@@ -232,11 +286,13 @@ pub fn run() -> i32 {
             playing_id = id;
         }
         let name = playing_name.clone();
+        let update = update::State::load();
         handle.update(move |t| {
             t.reap();
             t.state = state;
             t.playing = name;
             t.stats = stats;
+            t.update = update;
         });
         std::thread::sleep(POLL);
     }

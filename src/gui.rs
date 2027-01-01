@@ -20,6 +20,7 @@ use th_linux_lcd::shared::{
     BootAnim, Cmd, DaemonStatus, OnDevice, OverlaySettings, OverlayStyle, Resp, StandbyImage, Stat, Video,
     OVERLAY_BOTTOM, OVERLAY_SIZE_RANGE, OVERLAY_TOP, OVERLAY_VERTICAL_RANGE,
 };
+use th_linux_lcd::update;
 use uuid::Uuid;
 
 // ── Palette ───────────────────────────────────────────────────────────────────
@@ -185,6 +186,15 @@ fn card_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, BORDER))
         .rounding(Rounding::same(RADIUS))
         .inner_margin(egui::Margin::same(16.0))
+}
+
+/// Dim the app behind a dialog and swallow clicks on it.
+fn dim_backdrop(ctx: &egui::Context, id: &str) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new(id)).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(160));
+        ui.allocate_rect(screen, Sense::click());
+    });
 }
 
 fn draw_circle_image(painter: &egui::Painter, center: Pos2, radius: f32, tex_id: egui::TextureId) {
@@ -384,6 +394,76 @@ enum Confirm {
     Delete { tab: Tab, id: String, name: String },
 }
 
+/// Update banner and dialog.
+struct Updates {
+    prefs: update::Prefs,
+    state: update::State,
+    last_reload: Instant,
+    /// A "check now" in progress.
+    checking: Option<Receiver<Result<update::State, String>>>,
+    /// Result of the last "check now" or install click.
+    message: String,
+    dialog_open: bool,
+    /// Banner closed for this version until the next start.
+    dismissed: Option<update::Version>,
+}
+
+impl Updates {
+    fn new(data: &Path) -> Self {
+        Self {
+            prefs: update::load_prefs(data),
+            state: update::State::load(),
+            last_reload: Instant::now(),
+            checking: None,
+            message: String::new(),
+            dialog_open: false,
+            dismissed: None,
+        }
+    }
+
+    fn poll(&mut self) {
+        if let Some(rx) = &self.checking {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.checking = None;
+                    self.message = match result {
+                        Ok(state) => {
+                            self.state = state;
+                            match self.state.available() {
+                                Some(_) => String::new(),
+                                None => "You have the newest version.".into(),
+                            }
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    };
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.checking = None,
+            }
+        }
+        if self.last_reload.elapsed() >= STATUS_POLL {
+            self.last_reload = Instant::now();
+            self.state = update::State::load();
+        }
+    }
+
+    fn check_now(&mut self) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check());
+        });
+        self.message.clear();
+        self.checking = Some(rx);
+    }
+
+    fn install(&mut self) {
+        self.message = match update::start_install() {
+            Ok(()) => String::new(),
+            Err(e) => format!("Error: {e}"),
+        };
+    }
+}
+
 pub struct App {
     data_dir: PathBuf,
     videos: Vec<Video>,
@@ -419,6 +499,7 @@ pub struct App {
     /// Overlay settings being edited but not yet confirmed by the daemon
     /// (e.g. while a slider is dragged), and when they last changed.
     overlay_edit: Option<(OverlaySettings, Instant)>,
+    updates: Updates,
 }
 
 fn daemon_reachable() -> bool {
@@ -686,6 +767,7 @@ impl App {
             selected_video: videos.first().map(|v| v.id.clone()),
             selected_standby: standby.first().map(|i| i.id.clone()),
             selected_boot: boot_anims.first().map(|a| a.id.clone()),
+            updates: Updates::new(&data),
             data_dir: data,
             videos,
             standby,
@@ -714,6 +796,14 @@ impl App {
             }
         }
         app.ensure_daemon();
+        // The tray does this too, but it may not be running.
+        std::thread::spawn(|| {
+            let mut poller = update::Poller::new();
+            loop {
+                poller.tick();
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
         if !warnings.is_empty() {
             app.status_msg = format!("Warning: {}", warnings.join("; "));
         }
@@ -1324,7 +1414,12 @@ impl App {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
-                        ui.label(mono(concat!("v", env!("CARGO_PKG_VERSION")), 9.0, TEXT_FAINT));
+                        let color = if self.updates.state.available().is_some() { AMBER } else { TEXT_DIM };
+                        let text = mono(format!("{} · updates", update::Version::current()), 9.0, color);
+                        let link = ui.add(egui::Label::new(text).selectable(false).sense(Sense::click()));
+                        if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.updates.dialog_open = true;
+                        }
                     });
                 });
             });
@@ -1616,6 +1711,157 @@ impl App {
         }
     }
 
+    /// One-line banner under the top bar while there is something to do about an update.
+    fn ui_update_banner(&mut self, ctx: &egui::Context) {
+        let state = &self.updates.state;
+        let installing = state.installing();
+        let restart = state.restart_needed();
+        let available = state.available().filter(|&v| Some(v) != self.updates.dismissed);
+        let failed = state.failed().map(|f| f.msg.clone());
+        if installing.is_none() && restart.is_none() && available.is_none() {
+            return;
+        }
+        egui::TopBottomPanel::top("update_banner")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_SEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(v) = installing {
+                        ui.add(egui::Spinner::new().size(11.0).color(AMBER));
+                        ui.label(mono(format!("Installing {v}. This takes a few minutes."), 10.5, AMBER));
+                        return;
+                    }
+                    if let Some(v) = available {
+                        let (text, color) = match &failed {
+                            Some(_) => (format!("{v} could not be installed"), RED),
+                            None => (format!("{v} is available"), GREEN),
+                        };
+                        let label = ui.label(mono(text, 10.5, color));
+                        if let Some(msg) = failed {
+                            label.on_hover_text(msg);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost_button(ui, true, "LATER") {
+                                self.updates.dismissed = Some(v);
+                            }
+                            if ghost_button(ui, true, "WHAT'S NEW") {
+                                update::open_url(&update::changes_url(v));
+                            }
+                            if ghost_button(ui, true, "UPDATE") {
+                                self.updates.dialog_open = true;
+                            }
+                        });
+                    } else if let Some(v) = restart {
+                        ui.label(mono(format!("{v} is installed"), 10.5, GREEN));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost_button(ui, self.bg_task.is_none(), "RESTART APP") {
+                                // Replaces this process; only returns on failure.
+                                let e = Command::new(shared::app_exe()).exec();
+                                self.status_msg = format!("Error: cannot restart: {e}");
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    fn ui_update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.updates.dialog_open {
+            return;
+        }
+        dim_backdrop(ctx, "updates_backdrop");
+        let current = update::Version::current();
+        let can_install = update::can_self_update();
+        let up = &mut self.updates;
+        let mut prefs = up.prefs;
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Window::new("Updates")
+            .title_bar(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(card_frame().inner_margin(egui::Margin::same(20.0)))
+            .show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                ui.label(mono("Updates", 13.0, GREEN).strong());
+                ui.add_space(10.0);
+
+                let available = up.state.available();
+                let installing = up.state.installing();
+                let status = if let Some(v) = installing {
+                    format!("Installing {v}. This takes a few minutes; you can keep using the app.")
+                } else if let Some(v) = available {
+                    format!("{v} is available. You have {current}.")
+                } else if let Some(v) = up.state.restart_needed() {
+                    format!("{v} is installed. Restart the app to use it.")
+                } else {
+                    format!("You have {current}.")
+                };
+                ui.label(mono(status, 10.5, GREEN));
+                if let (Some(f), None) = (up.state.failed(), installing) {
+                    ui.label(mono(format!("Last attempt failed: {}", f.msg), 10.0, RED));
+                    ui.label(mono(format!("Log: {}", update::log_path().display()), 9.0, TEXT_DIM));
+                }
+                if available.is_some() && !can_install {
+                    ui.label(mono("This copy came from a package. Update it the way you installed it.", 10.0, AMBER));
+                }
+                if !up.message.is_empty() {
+                    let color = if up.message.starts_with("Error") { RED } else { TEXT_DIM };
+                    ui.label(mono(&up.message, 10.0, color));
+                }
+                ui.add_space(12.0);
+
+                let on_off = |on: bool| if on { "ON" } else { "OFF" };
+                ui.horizontal(|ui| {
+                    if toggle_chip(ui, true, on_off(prefs.check), prefs.check, 48.0).clicked() {
+                        prefs.check = !prefs.check;
+                    }
+                    ui.label(mono("Notify me about new versions", 10.5, TEXT_DIM));
+                });
+                ui.horizontal(|ui| {
+                    let usable = prefs.check && can_install;
+                    let on = usable && prefs.auto_install;
+                    if toggle_chip(ui, usable, on_off(on), on, 48.0).clicked() {
+                        prefs.auto_install = !prefs.auto_install;
+                    }
+                    ui.label(mono("Install new versions automatically", 10.5, TEXT_DIM));
+                });
+                ui.add_space(4.0);
+                ui.label(mono("Updates are built on this PC. Streaming pauses briefly at the end.", 9.5, TEXT_FAINT));
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    if available.is_some() && can_install {
+                        if primary_button(ui, installing.is_none(), "INSTALL NOW") {
+                            up.install();
+                        }
+                    } else {
+                        let idle = up.checking.is_none() && installing.is_none();
+                        if primary_button(ui, idle, if idle { "CHECK NOW" } else { "CHECKING..." }) {
+                            up.check_now();
+                        }
+                    }
+                    if ghost_button(ui, true, "CLOSE") {
+                        close = true;
+                    }
+                });
+            });
+        if prefs != up.prefs {
+            up.prefs = prefs;
+            if let Err(e) = update::save_prefs(&self.data_dir, &prefs) {
+                up.message = format!("Error: {e}");
+            }
+        }
+        if close {
+            up.dialog_open = false;
+            up.message.clear();
+        }
+    }
+
     fn ui_confirm(&mut self, ctx: &egui::Context) {
         let Some(confirm) = &self.confirm else { return };
         let (title, body, ok_label, ok_color) = match confirm {
@@ -1635,15 +1881,7 @@ impl App {
             }
         };
 
-        // Dim the app behind the dialog.
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("confirm_backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(
-            ctx,
-            |ui| {
-                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(160));
-                ui.allocate_rect(screen, Sense::click());
-            },
-        );
+        dim_backdrop(ctx, "confirm_backdrop");
 
         let mut decision = None;
         egui::Window::new(title)
@@ -1704,9 +1942,10 @@ impl eframe::App for App {
         self.poll_events();
         self.poll_bg();
         self.poll_status();
+        self.updates.poll();
         ctx.request_repaint_after(if self.bg_task.is_some() { Duration::from_millis(100) } else { STATUS_POLL });
 
-        if self.confirm.is_none() {
+        if self.confirm.is_none() && !self.updates.dialog_open {
             let pressed = ctx.input(|i| {
                 [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3]
                     .iter()
@@ -1723,6 +1962,7 @@ impl eframe::App for App {
         }
 
         self.ui_top_bar(ctx);
+        self.ui_update_banner(ctx);
         self.ui_status_bar(ctx);
         self.ui_sidebar(ctx);
         egui::CentralPanel::default().frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(18.0))).show(
@@ -1737,6 +1977,7 @@ impl eframe::App for App {
                 self.ui_gallery(ui, ctx);
             },
         );
+        self.ui_update_dialog(ctx);
         self.ui_confirm(ctx);
     }
 }
